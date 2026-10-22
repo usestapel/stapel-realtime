@@ -17,9 +17,9 @@ that was actually proven by tests in production shape.
   current sequence, and the rows after a sequence) and nothing else.
 
 Both inherit the same substrate: G14 authentication, the fail-closed
-:mod:`~stapel_realtime.authorize` seam, the v1 envelope, heartbeat with
-token-expiry re-check, disconnect-on-overflow backpressure, and
-revoke-to-kick.
+:mod:`~stapel_realtime.authorize` seam re-asked every ``AUTHORIZE_CACHE_S``
+on an open socket, the v1 envelope, heartbeat with token-expiry re-check,
+disconnect-on-overflow backpressure, and revoke-to-kick.
 
 Channels is an optional extra. Importing this module without it raises a clear
 ImportError; nothing in the package imports it at app-ready time, so an
@@ -98,6 +98,12 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
     #: ``async (scope, stream_key) -> bool``. ``None`` means :func:`deny`.
     authorizer: Callable[[dict, str], Awaitable[bool]] | None = None
 
+    #: Client frame types that act on the stream (writes). Each one re-asks
+    #: :meth:`authorize` uncached before its handler runs, so a right withdrawn
+    #: by any path — including one that never calls ``revoke()`` — stops the
+    #: next write, not the next reconnect. Read-only consumers leave it empty.
+    reauthorize_frames: frozenset[str] = frozenset()
+
     # ── lifecycle ────────────────────────────────────────────────────────
 
     async def connect(self):
@@ -110,6 +116,7 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
         self._closing = False
         self._writer_task: asyncio.Task | None = None
         self._heartbeat_task: asyncio.Task | None = None
+        self._reauthorize_task: asyncio.Task | None = None
         self._outbox: asyncio.Queue = asyncio.Queue(
             maxsize=max(1, int(realtime_settings.SEND_QUEUE_SIZE))
         )
@@ -151,10 +158,15 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
         interval = float(realtime_settings.HEARTBEAT_S or 0)
         if interval > 0:
             self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(interval))
+        recheck = self._reauthorize_interval()
+        if recheck > 0:
+            self._reauthorize_task = asyncio.create_task(
+                self._reauthorize_loop(recheck)
+            )
 
     async def disconnect(self, code):
         self._closing = True
-        for task in (self._heartbeat_task, self._writer_task):
+        for task in (self._heartbeat_task, self._writer_task, self._reauthorize_task):
             if task is not None:
                 task.cancel()
         session = getattr(self, "_presence_session", None)
@@ -192,7 +204,8 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
         return await authorizer(scope, stream_key)
 
     async def _authorize_cached(self, *, force: bool = False) -> bool:
-        """``authorize()`` on connect and again on every ``hello``.
+        """``authorize()`` on connect, on every ``hello``, on every frame in
+        :attr:`reauthorize_frames` (uncached) and on the periodic re-check.
 
         The substrate requires the check on subscription *and* re-subscription
         — a socket that was authorized once and then re-hellos must not be
@@ -231,13 +244,22 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
                 wire.ERROR_BAD_TYPE, f"unknown or unaccepted frame type {frame.type!r}"
             )
             return
-        if frame.type == wire.HELLO and not await self._authorize_cached():
-            await self._error(
-                wire.ERROR_UNAUTHORIZED, "no longer authorized for this stream"
+        if frame.type == wire.HELLO or frame.type in self.reauthorize_frames:
+            allowed = await self._authorize_cached(
+                force=frame.type in self.reauthorize_frames
             )
-            await self._drain_then_close(CLOSE_FORBIDDEN)
-            return
+            if not allowed:
+                await self._lost_access()
+                return
         await handler(frame)
+
+    async def _lost_access(self) -> None:
+        """Say why, then close 4403 — terminal: the same credentials will not
+        get back in until the user's rights change."""
+        await self._error(
+            wire.ERROR_UNAUTHORIZED, "no longer authorized for this stream"
+        )
+        await self._drain_then_close(CLOSE_FORBIDDEN)
 
     def frame_handlers(self) -> dict[str, Callable[[wire.Frame], Awaitable[None]]]:
         """client frame type -> handler. Subclasses extend this mapping."""
@@ -386,6 +408,54 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
             if self._pong_pending and not self._closing:
                 self._closing = True
                 await self.close(code=CLOSE_HEARTBEAT_TIMEOUT)
+                return
+
+    # ── periodic re-authorization ────────────────────────────────────────
+
+    def _reauthorize_interval(self) -> float:
+        """Seconds between two re-asks of :meth:`authorize` on an open socket.
+
+        ``AUTHORIZE_CACHE_S`` is the promised ceiling on how long a withdrawn
+        right keeps a live stream; with the cache off (0) the heartbeat sets
+        the pace instead. Both 0: no periodic re-check (``revoke()`` only).
+        """
+        cache = float(realtime_settings.AUTHORIZE_CACHE_S or 0)
+        if cache > 0:
+            return cache
+        return float(realtime_settings.HEARTBEAT_S or 0)
+
+    async def _reauthorize_loop(self, interval: float):
+        """Re-run ``authorize()`` every ``interval`` seconds, uncached.
+
+        Without this the verdict given at connect lasted for the life of the
+        socket: a subscriber who never re-sent ``hello`` kept receiving after
+        losing access unless the module remembered to ``revoke()`` on every
+        path that withdraws it. A failing authorizer closes 1011 — not
+        terminal, so the client reconnects and is asked again at the door;
+        keeping the stream open on an unanswered question would fail open.
+        """
+        while True:
+            await asyncio.sleep(interval)
+            if self._closing:
+                return
+            try:
+                allowed = await self._authorize_cached(force=True)
+            except Exception:
+                logger.warning(
+                    "realtime: re-authorization failed on %s; closing 1011",
+                    self.stream_key,
+                    exc_info=True,
+                )
+                self._closing = True
+                await self.close(code=1011)
+                return
+            if self._closing:
+                return
+            if not allowed:
+                logger.info(
+                    "realtime: access withdrawn on %s; closing 4403", self.stream_key
+                )
+                await self._lost_access()
                 return
 
     def _token_expired(self) -> bool:

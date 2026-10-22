@@ -19,7 +19,9 @@ without a lookup table:
                                       or the token's ``exp`` passed while the
                                       socket was open
  4403    FORBIDDEN                    authenticated, but ``authorize()`` said
-                                      no for this stream
+                                      no for this stream (at connect or on a
+                                      re-check mid-socket); also core's
+                                      handshake refusal of the ``Origin``
  4404    STREAM_UNKNOWN               the URL resolved to a stream key the
                                       consumer cannot serve
  4408    HEARTBEAT_TIMEOUT            no ``pong`` within the heartbeat window

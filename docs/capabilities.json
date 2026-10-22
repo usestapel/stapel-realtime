@@ -1,6 +1,6 @@
 {
   "module": "stapel-realtime",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "provides": "Realtime delivery substrate: the L1 library behind the Signal primitive (stapel_core.comm.signal). Ships the Channels/Redis transport for the core's signal-delivery seam, the two consumers every browser socket in the fleet is built from (EphemeralStreamConsumer for at-most-once Signal fan-out; ResumableStreamConsumer for hello/welcome/replay/live journals with seq dedup and a bounded replay window), the versioned v1 wire envelope, the canonical <mod>:<scope_type>:<scope_id>[:<topic>] stream key, a fail-closed per-stream authorize seam with the workspace-capability authorizer, revoke-to-kick, heartbeat with JWT-exp re-check, disconnect-on-overflow backpressure, the fleet close-code canon, build_websocket_application() host assembly with a port-aware origin guard, the fleet's presence oracle, and eight system checks. Presence is a TTL lease in the fleet-shared cache (stapel_core.core.fleet_cache), written by the base consumer on connect, on every heartbeat tick and on disconnect — no model, no migration — and read by two comm Functions: realtime.is_live {user_id, family?} -> {live, sessions, last_seen} and realtime.live_batch {user_ids[<=100], family?} -> {users: {id: {...}}}. That pair is the whole comm surface; there are no models, migrations, views or urls, and no HTTP route of its own, so a peer asks over the bus like any other Function. It is installed as a Django app so the checks and the Functions are registered.",
   "axes": [
     {
@@ -41,7 +41,7 @@
         "co_gates": []
       },
       "curated": {
-        "summary": "Widest resume gap replayed inline on a resumable stream, and the LIMIT passed to the module's get_replay_rows hook. A wider gap answers error{code=resync} and the client re-hydrates over HTTP pagination — there is no infinite rewind by design.",
+        "summary": "Widest resume gap replayed inline on a resumable stream, and the LIMIT passed to the module's get_replay_rows hook. A wider gap answers a resync frame (not an error) and the client re-hydrates over HTTP pagination — there is no infinite rewind by design.",
         "business_label": "How far back a reconnecting client is caught up over the socket"
       }
     },
@@ -69,7 +69,7 @@
         "co_gates": []
       },
       "curated": {
-        "summary": "Seconds an authorize() verdict is reused for the same (user, stream) within one socket, matching the capability cache the HTTP path already accepts. This is the acknowledged ceiling on the residual leak window; the way to shorten it for a specific stream is revoke(), not a lower TTL.",
+        "summary": "Seconds an authorize() verdict is reused within one socket, and the interval at which an open socket is re-asked uncached: the ceiling on how long a withdrawn right keeps a live stream without revoke().",
         "business_label": "How long a subscription verdict is trusted before it is re-asked"
       }
     },
@@ -212,7 +212,7 @@
       "name": "close_code_name",
       "kind": "predicate",
       "path": "stapel_realtime.close_codes.close_code_name",
-      "intent": "Machine name for a close code (4403 -> 'forbidden'). Use it in logs and in a client's reconnect switch instead of comparing bare numbers; TERMINAL_CLOSE_CODES next to it names the ones a client must not retry with the same credentials."
+      "intent": "Machine name for a close code (4403 -> 'forbidden'). Use it in logs and in a client's reconnect switch instead of comparing bare numbers; TERMINAL_CLOSE_CODES (4403, 4404, 4410) are the ones a client must not retry; 4401 means refresh the token."
     },
     {
       "name": "deliver",

@@ -137,7 +137,7 @@
     },
     "close_code_name": {
       "kind": "predicate",
-      "intent": "Machine name for a close code (4403 -> 'forbidden'). Use it in logs and in a client's reconnect switch instead of comparing bare numbers; TERMINAL_CLOSE_CODES next to it names the ones a client must not retry with the same credentials."
+      "intent": "Machine name for a close code (4403 -> 'forbidden'). Use it in logs and in a client's reconnect switch instead of comparing bare numbers; TERMINAL_CLOSE_CODES (4403, 4404, 4410) are the ones a client must not retry; 4401 means refresh the token."
     },
     "open_stream": {
       "kind": "factory",

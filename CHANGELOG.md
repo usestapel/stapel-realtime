@@ -4,6 +4,34 @@ All notable changes to stapel-realtime are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Pre-1.0 semver: **minor = breaking**, patch = compatible.
 
+## [0.2.3] — 2026-10-22
+
+### Fixed — an open socket loses its stream when its access goes
+
+`authorize()` was asked at connect and on `hello` only; the heartbeat never
+asked again. A subscriber who never re-sent `hello` kept receiving after
+losing access unless the module called `revoke()` on every path that withdraws
+it, while `AUTHORIZE_CACHE_S` was documented as the ceiling on that window.
+Now every open socket is re-asked, uncached, every `AUTHORIZE_CACHE_S` seconds
+(the heartbeat's interval when the cache is 0): a "no" answers
+`error{code=unauthorized}` and closes 4403; an authorizer that raises closes
+1011, which is not terminal, so the client reconnects and is asked at the door.
+
+### Added — `reauthorize_frames`
+
+A consumer lists its write frame types in `reauthorize_frames`; each such frame
+re-asks `authorize()` uncached before its handler runs, so a write stops at the
+next frame after access is withdrawn by any path, not at the next reconnect.
+
+### Fixed — the docs name the terminal close codes the code has
+
+MODULE.md, CONFIG.MD, llms.txt and the 4403 row now say what the code does:
+terminal codes are 4403, 4404, 4410 (4401 means refresh the token and
+reconnect); 4403 also covers a refused origin and access lost mid-socket; a
+resume gap wider than `MAX_REPLAY` answers a `resync` frame, not
+`error{code=resync}`. A test pins every "terminal" sentence in the docs to
+`TERMINAL_CLOSE_CODES`.
+
 ## [0.2.2] — 2026-10-15
 
 Patch: `CONFIG.MD` declared `URL_PREFIX` with source `namespace only`, which

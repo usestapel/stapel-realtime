@@ -34,9 +34,10 @@ realtime_settings = AppSettings(
         # Seconds to wait for the client's ``pong`` before closing 4408.
         "HEARTBEAT_TIMEOUT_S": 10,
         # ── resumable streams ────────────────────────────────────────────
-        # Widest resume gap replayed inline. A wider gap answers ``error``
-        # with code ``resync``; the client re-hydrates over HTTP. There is no
-        # infinite rewind by design (substrate §1.7).
+        # Widest resume gap replayed inline. A wider gap answers a ``resync``
+        # frame (not an ``error``); the client re-hydrates over HTTP and the
+        # socket stays open. There is no infinite rewind by design
+        # (substrate §1.7).
         "MAX_REPLAY": 500,
         # ── backpressure ─────────────────────────────────────────────────
         # Outbound frames buffered per socket before the substrate gives up
@@ -45,10 +46,12 @@ realtime_settings = AppSettings(
         "SEND_QUEUE_SIZE": 100,
         # ── authorization ────────────────────────────────────────────────
         # Seconds an ``authorize()`` verdict is reused for the same
-        # (user, stream) pair on re-subscription within one socket. Matches
-        # the 30s capability cache the HTTP path already accepts (spec §6.3)
-        # — the acknowledged ceiling on the residual leak window for paths
-        # that do not get an explicit revoke().
+        # (user, stream) pair on re-subscription within one socket, and the
+        # interval at which an open socket is re-asked uncached. Matches the
+        # 30s capability cache the HTTP path already accepts (spec §6.3) —
+        # the ceiling on how long a withdrawn right keeps a live stream on
+        # paths that do not call revoke(). 0 = no cache; the heartbeat then
+        # paces the re-check.
         "AUTHORIZE_CACHE_S": 30,
         # ── presence ─────────────────────────────────────────────────────
         # Seconds one live session counts for without a refresh. The base

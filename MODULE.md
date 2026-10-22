@@ -95,9 +95,14 @@ class ConversationConsumer(ResumableStreamConsumer):
 
 The hook runs **on connect and again on every `hello`** — subscription and
 re-subscription, per substrate §1.6 — with the verdict cached for
-`AUTHORIZE_CACHE_S` so a reconnect does not pay a capability round-trip. A
-`hello` that fails re-authorization gets `error{code=unauthorized}` and close
-4403.
+`AUTHORIZE_CACHE_S` so a reconnect does not pay a capability round-trip. An
+open socket is also re-asked, uncached, every `AUTHORIZE_CACHE_S` seconds (the
+heartbeat's interval when the cache is 0), so a right withdrawn by a path that
+never calls `revoke()` ends a listening socket within that window. Frame types
+a consumer lists in `reauthorize_frames` (its writes) are re-asked uncached
+before each handler runs. A failed re-authorization answers
+`error{code=unauthorized}` and closes 4403; an authorizer that raises mid-socket
+closes 1011 (not terminal — the client reconnects and is asked at the door).
 
 `WorkspaceCapability` asks `require_capability` — the same predicate the HTTP
 path uses, with the same 30-second cache — and refuses on every non-answer:
@@ -193,15 +198,16 @@ break, and that is where it surfaces.
 |---|---|---|
 | 4400 | `protocol_error` | Repeated non-envelope frames |
 | 4401 | `unauthenticated` | No/invalid token at handshake, or `exp` passed mid-socket |
-| 4403 | `forbidden` | `authorize()` said no |
+| 4403 | `forbidden` | `authorize()` said no (at connect, or on a re-check mid-socket), or core's handshake refused the `Origin` |
 | 4404 | `stream_unknown` | The URL did not resolve to a servable stream |
 | 4408 | `heartbeat_timeout` | No `pong` in the window |
 | 4410 | `revoked` | Rights withdrawn while connected (a `kick` frame precedes it) |
 | 4413 | `overflow` | Client too slow; send queue overflowed |
 | 4503 | `data_home_unavailable` | Tenant data home unresolvable (L2+ isolation) |
 
-`TERMINAL_CLOSE_CODES` names the ones a client must not retry with the same
-credentials.
+Terminal close codes, `TERMINAL_CLOSE_CODES`: `4403`, `4404`, `4410` — a client
+must not retry them with the same credentials. `4401` is not terminal: refresh
+the token and reconnect.
 
 ### System checks
 
