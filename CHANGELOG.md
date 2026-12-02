@@ -4,6 +4,18 @@ All notable changes to stapel-realtime are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Pre-1.0 semver: **minor = breaking**, patch = compatible.
 
+## [Unreleased]
+
+### Fixed — an `exp` that can never pass no longer admits a socket for good
+
+- Only a finite number is an `exp`. NaN and infinity compared as "not yet"
+  forever, and a numeric string (`"nan"`, `"inf"`, `"1e30"`) was parsed and
+  admitted, so such claims gave a socket with no end. They now fail closed
+  (4401 at connect), as missing or non-numeric `exp` already did. Claims from
+  core's JWT middleware always carry an integer `exp` and are unaffected.
+- Frames already in flight after the expiry close no longer each send another
+  4401 close and log line; the first one closes, the rest are dropped.
+
 ## [0.2.4] — 2026-12-02
 
 ### Fixed — an accepted socket now really closes 4401 when its token expires

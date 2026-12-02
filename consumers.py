@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Sequence
@@ -239,7 +240,8 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
         on a frame from an expired credential.
         """
         if self._token_expired():
-            await self._close_expired()
+            if not self._closing:
+                await self._close_expired()
             return
         await super().receive(text_data=text_data, bytes_data=bytes_data, **kwargs)
 
@@ -485,18 +487,19 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
         JWT middleware has stamped ``exp`` on every admitted token since
         stapel-core 0.100.0, so claims without it come from something that
         cannot say when the credential ends, and "never" is not an answer a
-        socket may act on.
+        socket may act on. Only a finite number is an ``exp``: NaN and
+        infinity never compare as passed, and a string is not what a verifier
+        stamps.
         """
         if "stapel_claims" not in self.scope:
             return False
         claims = self.scope.get("stapel_claims")
         exp = claims.get("exp") if isinstance(claims, dict) else None
-        if exp is None or isinstance(exp, bool):
+        if isinstance(exp, bool) or not isinstance(exp, (int, float)):
             return True
-        try:
-            return float(exp) <= time.time()
-        except (TypeError, ValueError):
+        if isinstance(exp, float) and not math.isfinite(exp):
             return True
+        return exp <= time.time()
 
     async def _close_expired(self) -> None:
         """Close 4401: a socket that outlives its token is a session with a

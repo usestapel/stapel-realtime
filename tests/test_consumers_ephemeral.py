@@ -315,6 +315,40 @@ class TestHeartbeat:
             )
             assert socket.close_code == CLOSE_UNAUTHENTICATED, claims
 
+    async def test_an_exp_that_never_passes_fails_closed(self, user):
+        """NaN and infinity compare as "not yet" forever, and a numeric string
+        is not what any verifier stamps: none of them is an expiry."""
+        for exp in (float("nan"), float("inf"), "nan", "inf", "4102444800"):
+            socket = await open_stream(
+                OpenConsumer,
+                user=user,
+                url_kwargs=WS_KWARGS,
+                claims={"exp": exp},
+                expect_accept=False,
+            )
+            assert socket.close_code == CLOSE_UNAUTHENTICATED, exp
+
+    async def test_frames_after_the_expiry_close_do_not_close_again(
+        self, user, monkeypatch
+    ):
+        """One 4401 per socket, however many frames were already in flight."""
+        from stapel_realtime import consumers as consumers_module
+
+        now = time.time()
+        socket = await open_stream(
+            OpenConsumer,
+            user=user,
+            url_kwargs=WS_KWARGS,
+            claims={"exp": int(now) + 60},
+        )
+        monkeypatch.setattr(consumers_module.time, "time", lambda: now + 120)
+        for _ in range(3):
+            await socket.communicator.send_json_to({"v": 1, "type": "ping"})
+        closes = []
+        while not await socket.communicator.receive_nothing(timeout=0.3):
+            closes.append(await socket.communicator.receive_output(timeout=1))
+        assert closes == [{"type": "websocket.close", "code": CLOSE_UNAUTHENTICATED}]
+
     async def test_a_scope_with_no_token_claims_has_nothing_to_expire(self, user):
         """A host that authenticated the socket without a token (no
         `stapel_claims` key at all) is not refused for lacking an `exp`."""
