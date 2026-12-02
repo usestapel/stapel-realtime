@@ -197,7 +197,7 @@ break, and that is where it surfaces.
 | Code | Name | Meaning |
 |---|---|---|
 | 4400 | `protocol_error` | Repeated non-envelope frames |
-| 4401 | `unauthenticated` | No/invalid token at handshake, or `exp` passed mid-socket |
+| 4401 | `unauthenticated` | No/invalid/expired token at handshake, token claims without `exp`, or `exp` passed mid-socket (closed at the next heartbeat tick or on the next inbound frame, which is not processed) |
 | 4403 | `forbidden` | `authorize()` said no (at connect, or on a re-check mid-socket), or core's handshake refused the `Origin` |
 | 4404 | `stream_unknown` | The URL did not resolve to a servable stream |
 | 4408 | `heartbeat_timeout` | No `pong` in the window |

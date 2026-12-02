@@ -127,6 +127,9 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
         if user is None or not getattr(user, "is_authenticated", False):
             await self.close(code=CLOSE_UNAUTHENTICATED)
             return
+        if self._token_expired():
+            await self.close(code=CLOSE_UNAUTHENTICATED)
+            return
 
         # 2. Which stream is this socket?
         try:
@@ -227,6 +230,18 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
         return allowed
 
     # ── inbound ──────────────────────────────────────────────────────────
+
+    async def receive(self, text_data=None, bytes_data=None, **kwargs):
+        """Every inbound frame first meets the token's ``exp``.
+
+        Checked here, below ``receive_json``, so a subclass that overrides
+        ``receive_json`` (and does work before calling ``super()``) never acts
+        on a frame from an expired credential.
+        """
+        if self._token_expired():
+            await self._close_expired()
+            return
+        await super().receive(text_data=text_data, bytes_data=bytes_data, **kwargs)
 
     async def receive_json(self, content, **kwargs):
         try:
@@ -385,12 +400,7 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
             if self._closing:
                 return
             if self._token_expired():
-                # A socket that outlives its token is a session with a
-                # revoked credential (spec §6.4). Close 4401; the client
-                # reconnects with a fresh token — transparent in cookie mode.
-                logger.info("realtime: token expired on %s; closing 4401", self.stream_key)
-                self._closing = True
-                await self.close(code=CLOSE_UNAUTHENTICATED)
+                await self._close_expired()
                 return
             # The same tick renews the presence lease: one timer for "this
             # socket is alive" and "this person is watching", so the two can
@@ -405,9 +415,14 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
             self._pong_pending = True
             await self.send_frame(wire.PING)
             await asyncio.sleep(timeout)
-            if self._pong_pending and not self._closing:
+            if self._closing:
+                return
+            if self._pong_pending:
                 self._closing = True
                 await self.close(code=CLOSE_HEARTBEAT_TIMEOUT)
+                return
+            if self._token_expired():
+                await self._close_expired()
                 return
 
     # ── periodic re-authorization ────────────────────────────────────────
@@ -459,14 +474,37 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
                 return
 
     def _token_expired(self) -> bool:
-        claims = self.scope.get("stapel_claims") or {}
-        exp = claims.get("exp")
-        if exp is None:
+        """Has the token this socket was admitted with expired?
+
+        Same rule as the handshake's verifier (no leeway; expired when
+        ``exp <= now``), so a socket never outlives what the door would admit.
+
+        A scope with no ``stapel_claims`` at all was not admitted by a token
+        (the host authenticated it some other way): there is nothing to
+        expire. A scope WITH claims but no usable ``exp`` fails closed: core's
+        JWT middleware has stamped ``exp`` on every admitted token since
+        stapel-core 0.100.0, so claims without it come from something that
+        cannot say when the credential ends, and "never" is not an answer a
+        socket may act on.
+        """
+        if "stapel_claims" not in self.scope:
             return False
+        claims = self.scope.get("stapel_claims")
+        exp = claims.get("exp") if isinstance(claims, dict) else None
+        if exp is None or isinstance(exp, bool):
+            return True
         try:
             return float(exp) <= time.time()
         except (TypeError, ValueError):
-            return False
+            return True
+
+    async def _close_expired(self) -> None:
+        """Close 4401: a socket that outlives its token is a session with a
+        revoked credential (spec §6.4). Not terminal — the client reconnects
+        with a fresh token, transparently in cookie mode."""
+        logger.info("realtime: token expired on %s; closing 4401", self.stream_key)
+        self._closing = True
+        await self.close(code=CLOSE_UNAUTHENTICATED)
 
     # ── presence ─────────────────────────────────────────────────────────
 

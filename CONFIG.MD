@@ -27,7 +27,7 @@ canon a package's keys are unprefixed inside its own namespace, so they are
 
 | Key | Source | Purpose | Required | Default |
 |-----|--------|---------|----------|---------|
-| HEARTBEAT_S | env | seconds between server `ping` frames; each tick also re-checks the JWT `exp` and closes 4401 if it has passed. 0 disables both (realtime.W003). | no | 25 |
+| HEARTBEAT_S | env | seconds between server `ping` frames; each tick also re-checks the JWT `exp` and closes 4401 if it has passed. 0 disables both (realtime.W003); an inbound frame meets the `exp` check regardless. | no | 25 |
 | HEARTBEAT_TIMEOUT_S | env | seconds to wait for the client's `pong` before closing 4408. | no | 10 |
 | MAX_REPLAY | env | widest resume gap replayed inline on a resumable stream, and the `limit` passed to the module's `get_replay_rows` hook; a wider gap answers a `resync` frame (not an `error`) and the socket stays open. | no | 500 |
 | SEND_QUEUE_SIZE | env | outbound frames buffered per socket before the substrate closes 4413 rather than waiting on a slow reader. | no | 100 |

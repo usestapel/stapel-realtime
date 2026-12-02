@@ -291,16 +291,41 @@ class TestHeartbeat:
         assert (await socket.receive()).type == "still.here"
         await socket.close()
 
-    async def test_a_socket_outliving_its_token_is_closed_4401(self, user, settings):
-        """A socket that survives `exp` is a session with a revoked credential."""
+    async def test_an_expired_token_is_refused_at_the_door(self, user, settings):
+        """Claims already past `exp` never get a socket (no accept, 4401)."""
         settings.STAPEL_REALTIME = {"HEARTBEAT_S": 0.05, "HEARTBEAT_TIMEOUT_S": 0.5}
         socket = await open_stream(
             OpenConsumer,
             user=user,
             url_kwargs=WS_KWARGS,
             claims={"exp": time.time() - 1},
+            expect_accept=False,
         )
-        assert await socket.wait_closed(timeout=2) == CLOSE_UNAUTHENTICATED
+        assert socket.close_code == CLOSE_UNAUTHENTICATED
+
+    async def test_claims_without_exp_fail_closed(self, user):
+        """A token that cannot say when it ends is not taken as eternal."""
+        for claims in ({}, {"exp": None}, {"exp": "soon"}, {"exp": True}):
+            socket = await open_stream(
+                OpenConsumer,
+                user=user,
+                url_kwargs=WS_KWARGS,
+                claims=claims,
+                expect_accept=False,
+            )
+            assert socket.close_code == CLOSE_UNAUTHENTICATED, claims
+
+    async def test_a_scope_with_no_token_claims_has_nothing_to_expire(self, user):
+        """A host that authenticated the socket without a token (no
+        `stapel_claims` key at all) is not refused for lacking an `exp`."""
+        from channels.testing.websocket import WebsocketCommunicator
+
+        comm = WebsocketCommunicator(OpenConsumer.as_asgi(), "/ws/test/1")
+        comm.scope["user"] = user
+        comm.scope["url_route"] = {"args": (), "kwargs": WS_KWARGS}
+        connected, _ = await comm.connect()
+        assert connected
+        await comm.disconnect()
 
     async def test_a_live_token_is_not_disturbed(self, user, settings):
         settings.STAPEL_REALTIME = {"HEARTBEAT_S": 0.05, "HEARTBEAT_TIMEOUT_S": 0.5}

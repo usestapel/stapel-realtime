@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stapel-realtime"
-version = "0.2.3"
+version = "0.2.4"
 description = "Realtime delivery substrate for the Stapel framework — the Signal primitive on the wire"
 readme = "README.md"
 license = { text = "MIT" }
@@ -54,7 +54,12 @@ dependencies = [
     # whether that user is live — written there, the oracle would answer "no"
     # from every peer, which is the exact per-service illusion fleet_cache
     # exists to end. A floor, not a preference.
-    "stapel-core>=0.92.1,<1.0",
+    #
+    # 0.2.4 moves it to 0.100.0: the first core whose JWT middleware puts
+    # `exp` into scope["stapel_claims"]. The consumer now refuses token claims
+    # without `exp` (fail closed), so on an older core every token socket
+    # would be refused at the door.
+    "stapel-core>=0.100.0,<1.0",
 ]
 
 [project.urls]
@@ -68,7 +73,7 @@ Issues = "https://github.com/usestapel/stapel-realtime/issues"
 # The envelope, the stream-key canon and the delivery seam work without
 # Channels (they degrade to a silent no-op — that is the contract). Serving a
 # socket does not: consumers, the test harness and the host assembly need it.
-channels = ["stapel-core[channels]>=0.92.1,<1.0", "channels>=4.0,<5"]
+channels = ["stapel-core[channels]>=0.100.0,<1.0", "channels>=4.0,<5"]
 # The v1 fan-out transport across replicas. Single-worker hosts can run the
 # in-memory layer; anything else is realtime.E001.
 redis = ["channels-redis>=4.2,<5"]
@@ -79,7 +84,7 @@ redis = ["channels-redis>=4.2,<5"]
 # serving sockets should not be made to install one; a test run may.
 testing = ["channels>=4.0,<5", "daphne>=4,<5"]
 all = [
-    "stapel-core[channels]>=0.92.1,<1.0",
+    "stapel-core[channels]>=0.100.0,<1.0",
     "channels>=4.0,<5",
     "channels-redis>=4.2,<5",
     "daphne>=4,<5",

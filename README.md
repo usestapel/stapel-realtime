@@ -24,7 +24,7 @@ pip install stapel-realtime
 
 | Fact | Value |
 |---|---|
-| Version | `0.2.3` |
+| Version | `0.2.4` |
 | Python | `>=3.11` (3.11, 3.12, 3.13) |
 | Config axes | 9 |
 | Usage surface | 23 |

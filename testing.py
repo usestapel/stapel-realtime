@@ -23,6 +23,7 @@ run may.
 """
 from __future__ import annotations
 
+import time
 from typing import Any
 
 try:
@@ -118,7 +119,9 @@ async def open_stream(
 
     The G14 middleware is deliberately *not* in the path: these tests exercise
     the consumer, and core already tests the handshake. ``user`` and ``claims``
-    are placed in the scope exactly as the middleware would.
+    are placed in the scope exactly as the middleware would; omitted
+    ``claims`` stand for a token valid for another hour (the middleware always
+    stamps ``exp``, and a consumer refuses claims without one).
 
     With ``expect_accept=False`` the connection is expected to be refused and
     the returned client can be asked for the close code — that is how a
@@ -127,7 +130,10 @@ async def open_stream(
     application = consumer.as_asgi() if hasattr(consumer, "as_asgi") else consumer
     communicator = WebsocketCommunicator(application, path, headers=headers)
     communicator.scope["user"] = user
-    communicator.scope["stapel_claims"] = claims or {}
+    if claims is None:
+        now = int(time.time())
+        claims = {"exp": now + 3600, "iat": now}
+    communicator.scope["stapel_claims"] = claims
     communicator.scope["url_route"] = {"args": (), "kwargs": url_kwargs or {}}
     connected, detail = await communicator.connect()
     if expect_accept:

@@ -4,6 +4,38 @@ All notable changes to stapel-realtime are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Pre-1.0 semver: **minor = breaking**, patch = compatible.
 
+## [0.2.4] — 2026-12-02
+
+### Fixed — an accepted socket now really closes 4401 when its token expires
+
+The heartbeat compared `scope["stapel_claims"]["exp"]` with the clock, but
+core's JWT middleware delivered claims without `exp` before stapel-core
+0.100.0, so the check never fired and a socket outlived its token for as long
+as the connection held. The tests that covered it injected hand-written claims
+and passed against the broken core. A new test mints a real token with core's
+token API, admits it through `build_websocket_application()` (core's real
+middleware) and asserts the close; it fails on core 0.99.8 and passes on
+0.100.0.
+
+- The `stapel-core` floor is `>=0.100.0` (the core that stamps `exp`/`iat`).
+- Token claims without a usable `exp` fail closed (4401 at connect). A scope
+  with no `stapel_claims` at all (a host that authenticated the socket without
+  a token) has nothing to expire and is unchanged.
+- An expired token is refused at connect even when the handshake let it
+  through, and an inbound frame from an expired token closes the socket 4401
+  without being processed — checked before `receive_json`, so a subclass's
+  own `receive_json` never sees it.
+- The heartbeat re-checks `exp` after the pong window too, so an expired socket
+  is closed within one `HEARTBEAT_S` or `HEARTBEAT_TIMEOUT_S`, whichever is
+  next. No leeway: expired when `exp <= now`, the handshake verifier's rule.
+- `stapel_realtime.testing.open_stream()` without `claims` now stands for a
+  token valid for another hour; `claims={}` is refused.
+
+**Upgrade note.** 4401 mid-socket is now real. Clients must treat it as "refresh
+the access token, then reconnect" (it is not terminal), and should refresh
+before `exp` rather than wait for the close. A reconnect with the expired token
+is refused 4401 at the handshake.
+
 ## [0.2.3] — 2026-10-22
 
 ### Fixed — an open socket loses its stream when its access goes
