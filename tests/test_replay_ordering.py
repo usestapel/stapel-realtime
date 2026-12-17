@@ -58,6 +58,8 @@ class GatedConsumer(ResumableStreamConsumer):
     dispatched: asyncio.Queue | None = None
     on_replay_read = None
     server_seq_override: int | None = None
+    #: Replay reads that succeed before every further one raises.
+    reads_before_failure: int | None = None
 
     async def get_server_seq(self) -> int:
         if self.server_seq_override is not None:
@@ -65,6 +67,11 @@ class GatedConsumer(ResumableStreamConsumer):
         return JOURNAL[-1].seq if JOURNAL else 0
 
     async def get_replay_rows(self, after_seq, limit):
+        budget = type(self).reads_before_failure
+        if budget is not None:
+            if budget <= 0:
+                raise RuntimeError("journal unavailable")
+            type(self).reads_before_failure = budget - 1
         snapshot = [row for row in JOURNAL if row.seq > after_seq][:limit]
         hook = type(self).on_replay_read
         if hook is not None:
@@ -104,11 +111,13 @@ def journal():
     GatedConsumer.dispatched = asyncio.Queue()
     GatedConsumer.on_replay_read = None
     GatedConsumer.server_seq_override = None
+    GatedConsumer.reads_before_failure = None
     yield JOURNAL
     JOURNAL.clear()
     GatedConsumer.dispatched = None
     GatedConsumer.on_replay_read = None
     GatedConsumer.server_seq_override = None
+    GatedConsumer.reads_before_failure = None
 
 
 def row(seq: int) -> JournalRow:
@@ -311,3 +320,74 @@ class TestKickWins:
 
         assert_welcome_first(frames)
         assert 3 not in journal_seqs(frames)
+
+
+class TestWithoutHello:
+    async def test_signals_flow_but_journal_frames_wait_for_the_hello(
+        self, user, layer
+    ):
+        """A resumable socket has no cursor until ``hello``: a journal frame
+        sent before it could only precede the ``welcome``."""
+        socket = await open_stream(GatedConsumer, user=user, url_kwargs=CONV_KWARGS)
+        await publish(1)
+        await dispatched("frame", 1)
+        await sync_to_async(delivery.deliver)(
+            STREAM, {"v": 1, "type": "room.updated", "stream": STREAM, "payload": {}}
+        )
+        assert (await socket.receive()).type == "room.updated"
+        assert await socket.receive_nothing()
+
+        await socket.send(wire.HELLO, {"last_seq": 0})
+        frames = await frames_until(socket, wire.REPLAY_DONE)
+        assert_welcome_first(frames)
+        assert journal_seqs(frames) == [1]
+        await socket.close()
+
+    async def test_a_full_holding_area_loses_nothing(self, user, layer, settings):
+        settings.STAPEL_REALTIME = {"HEARTBEAT_S": 3600, "MAX_REPLAY": 3}
+        for n in (1, 2, 3):
+            JOURNAL.append(row(n))
+        socket = await open_stream(GatedConsumer, user=user, url_kwargs=CONV_KWARGS)
+        for n in (4, 5, 6, 7):
+            await publish(n)
+            await dispatched("frame", n)
+
+        await socket.send(wire.HELLO, {"last_seq": 4})
+        frames = await frames_until(socket, wire.REPLAY_DONE)
+        frames += await socket.drain()
+
+        assert_welcome_first(frames)
+        assert journal_seqs(frames) == [5, 6, 7]
+        await socket.close()
+
+
+class TestGapReadLimits:
+    async def test_a_live_gap_wider_than_the_window_answers_resync(
+        self, user, layer, settings
+    ):
+        settings.STAPEL_REALTIME = {"HEARTBEAT_S": 3600, "MAX_REPLAY": 2}
+        JOURNAL.append(row(1))
+        socket = await open_stream(GatedConsumer, user=user, url_kwargs=CONV_KWARGS)
+        await socket.hello(last_seq=1)
+        await socket.expect(wire.REPLAY_DONE)
+
+        JOURNAL.extend([row(2), row(3), row(4), row(5)])
+        await fan_out_only(5)
+        await dispatched("frame", 5)
+
+        frames = await socket.drain()
+        assert [(f.type, f.seq) for f in frames] == [(wire.RESYNC, None), (wire.LIVE, 5)]
+        assert frames[0].payload == {"gap": 3, "window": 2, "server_seq": 4}
+        await socket.close()
+
+    async def test_a_failed_gap_read_closes_instead_of_skipping(self, user, layer):
+        JOURNAL.append(row(1))
+        GatedConsumer.reads_before_failure = 1
+        socket = await open_stream(GatedConsumer, user=user, url_kwargs=CONV_KWARGS)
+        await socket.hello(last_seq=1)
+        await socket.expect(wire.REPLAY_DONE)
+
+        JOURNAL.extend([row(2), row(3)])
+        await fan_out_only(3)
+
+        assert await socket.wait_closed() == 1011

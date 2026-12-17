@@ -146,7 +146,8 @@ it:
   numbers (chat's `rev_seq`) pays one read per skipped range; a range wider
   than `MAX_REPLAY` answers `resync`; a failed read closes 1011.
 
-The hooks must therefore answer the gap read on the live path too, and a row
+A client that never sends `hello` therefore receives signals but no journal
+frame. The hooks must answer the gap read on the live path too, and a row
 must be in the journal before its fan-out (store-first, below). Pinned by
 `tests/test_replay_ordering.py` on the in-memory and the Redis layer.
 

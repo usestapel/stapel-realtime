@@ -33,6 +33,15 @@ Modules need no change. Hosts with journals that skip numbers (chat's
 `rev_seq` after an edit) pay one journal read per skipped range on the live
 path.
 
+### Changed (breaking) — a resumable socket sends no journal frame before `hello`
+
+A client must say `hello` before it receives `replay`/`live` frames on a
+resumable stream; until then they are held, and signals still flow. The
+browser and KMP clients already send `hello` on every open. A client or test
+that opened a resumable socket and waited for `live` without a `hello` now
+waits forever: send `hello{last_seq}` first (`StreamClient.hello()` in
+`stapel_realtime.testing`).
+
 ### Fixed — an `exp` that can never pass no longer admits a socket for good
 
 - Only a finite number is an `exp`. NaN and infinity compared as "not yet"
