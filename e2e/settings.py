@@ -51,9 +51,9 @@ CHANNEL_LAYERS = {
     "default": {
         "BACKEND": "channels_redis.core.RedisChannelLayer",
         "CONFIG": {
-            "hosts": [REDIS_URL],
-            # socket_timeout deliberately left unset — realtime.E002 explains
-            # why redis-py 8's 5s default kills a consumer parked in BZPOPMIN.
+            # Blocking reads: realtime.E002 explains why redis-py 8's 5s
+            # default socket_timeout kills a consumer parked in BZPOPMIN.
+            "hosts": [{"address": REDIS_URL, "socket_timeout": None}],
         },
     }
 }

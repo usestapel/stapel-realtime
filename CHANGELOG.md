@@ -6,6 +6,83 @@ Pre-1.0 semver: **minor = breaking**, patch = compatible.
 
 ## [Unreleased]
 
+### Changed (breaking) — a resumable socket sends no journal frame before `hello`
+
+- A client receives `replay`/`live` frames on a resumable stream only after it
+  says `hello`; signals still flow before it. The browser and KMP clients
+  already send `hello` on every open. A client or a test that opens a
+  resumable socket and waits for a journal frame without `hello` now waits
+  forever: send `hello{last_seq}` first (`StreamClient.hello()` in
+  `stapel_realtime.testing`, or send `hello` and read through `replay_done`
+  when signals may arrive first).
+- A module must meet a precondition it was already expected to meet: a row is
+  visible to `get_replay_rows` before any higher `seq` is fanned out, i.e.
+  `seq` allocation is serialized with the commit (see MODULE.md). Where it is
+  not, a row committed after a higher one was fanned out can still be lost to
+  an open subscription.
+- `hello` with a `last_seq` above the journal's `server_seq` (a restored or
+  truncated journal, another stream's cursor) answers `resync` with a
+  negative `gap`, instead of silently dropping live frames up to `last_seq`.
+
+### Fixed — a resumable socket no longer loses a row published while it subscribes
+
+A socket joins its stream's group when it is accepted, before the client's
+`hello` is handled. A journal frame fanned out in that window was sent live
+ahead of `welcome`, and its `seq` became the dedup cursor, so the replay
+skipped every older row the client did not have: a room that received two
+rows while a client connected showed only the newer one until a page reload.
+`ResumableStreamConsumer` now guarantees, per subscription:
+
+- `welcome` precedes every journal frame. A frame fanned out before the
+  `hello` is not sent; its row is already in the journal the replay reads,
+  and only its `seq` is remembered so that a replay read that missed it is
+  followed by a journal read.
+- Every row the journal holds in `(last_seq, server_seq]` is sent before
+  `replay_done`, exactly once.
+- After `replay_done`, frames go out once and in ascending `seq`. A live frame
+  that skips past the cursor first reads the skipped range from the journal
+  (`get_replay_rows`), so a fan-out that overtook an older one, or an older
+  one lost on the bus, is recovered when that later frame arrives. A range
+  wider than `MAX_REPLAY` answers `resync`; a failed read closes 1011 so the
+  client resumes from its own cursor.
+- A repeated `hello` on an open socket replays from the `last_seq` it names.
+- A `revoke` still wins: nothing follows the `kick`.
+
+A gap read happens only when a live frame arrives out of order, after a lost
+fan-out, or after a `seq` used without a fan-out on this stream. Numbers a
+journal frees (chat's `rev_seq` after an edit) sit below the cursor and cost
+nothing. Reads are per socket: one reordered frame on a stream with 50 open
+sockets is 50 reads.
+
+Not covered: a lost fan-out of the *last* row is recovered only by the next
+frame on the stream or by a reconnect; there is no periodic catch-up.
+
+### Changed — one slow-reader rule; protocol frames wait, signals drop
+
+- 4413 now means: frames are waiting and the writer has taken none for
+  `HEARTBEAT_TIMEOUT_S`. It used to mean "the queue filled once", which
+  closed a slow but healthy reader, and closed a flooded one at once; a
+  stalled reader is now closed after `HEARTBEAT_TIMEOUT_S` (10 s by default).
+- Every frame `send_frame` builds waits for room in the queue (`welcome`,
+  `replay`, `replay_done`, `resync`, `live`, `pong`, `ping`). Signals and
+  protocol errors are dropped when the queue is full: signals are
+  at-most-once by contract. A `kick` (and the `error` before 4403) discards
+  the frames still queued and goes next; nothing follows it.
+- The pong deadline runs from the moment the `ping` left the queue and
+  restarts while a handler holds the dispatcher, so a long replay or a slow
+  journal read is not a 4408. One ping at a time.
+
+### Fixed — a resume of 99 rows or more no longer closes 4413 with nothing sent
+
+The replay queued every frame without waiting for the writer, so `welcome`,
+the rows and `replay_done` overflowed the per-socket queue
+(`SEND_QUEUE_SIZE`, 100) at 99 rows: the socket closed 4413 before a single
+frame reached the wire, and the client reconnected with the same cursor
+forever. On a slow link the live frame or the heartbeat `ping` right after a
+long replay found the queue full and closed it the same way; with
+`HEARTBEAT_S` at its default a replay longer than about 25 s on a slow link
+could not finish. All of these now wait for the writer (above).
+
 ### Fixed — an `exp` that can never pass no longer admits a socket for good
 
 - Only a finite number is an `exp`. NaN and infinity compared as "not yet"

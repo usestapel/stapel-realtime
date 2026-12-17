@@ -28,9 +28,9 @@ canon a package's keys are unprefixed inside its own namespace, so they are
 | Key | Source | Purpose | Required | Default |
 |-----|--------|---------|----------|---------|
 | HEARTBEAT_S | env | seconds between server `ping` frames; each tick also re-checks the JWT `exp` and closes 4401 if it has passed. 0 disables both (realtime.W003); an inbound frame meets the `exp` check regardless. | no | 25 |
-| HEARTBEAT_TIMEOUT_S | env | seconds to wait for the client's `pong` before closing 4408. | no | 10 |
+| HEARTBEAT_TIMEOUT_S | env | seconds to wait for the client's `pong` before closing 4408 (restarted while a handler holds the dispatcher); also the slow-reader limit: frames waiting and none taken for this long closes 4413. | no | 10 |
 | MAX_REPLAY | env | widest resume gap replayed inline on a resumable stream, and the `limit` passed to the module's `get_replay_rows` hook; a wider gap answers a `resync` frame (not an `error`) and the socket stays open. | no | 500 |
-| SEND_QUEUE_SIZE | env | outbound frames buffered per socket before the substrate closes 4413 rather than waiting on a slow reader. | no | 100 |
+| SEND_QUEUE_SIZE | env | outbound frames buffered per socket. Protocol frames wait for room; a signal that finds it full is dropped. | no | 100 |
 | AUTHORIZE_CACHE_S | env | seconds an `authorize()` verdict is reused for the same (user, stream) within one socket, and the interval at which an open socket is re-asked uncached — the ceiling on how long a withdrawn right keeps a live stream on paths that do not call `revoke()`. | no | 30 |
 | PRESENCE_TTL_S | env | seconds one live session counts for without a refresh — the presence lease the base consumer renews on every heartbeat tick. Must stay above `HEARTBEAT_S` (realtime.W006); 0 disables the registry and `realtime.is_live` then answers "not live" for everyone. | no | 60 |
 | ALLOWED_ORIGINS | env | exact origins WITH port that may open a socket; empty disables the guard (realtime.W002), a malformed entry is realtime.E003. | no | [] |

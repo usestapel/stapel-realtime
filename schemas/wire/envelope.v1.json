@@ -65,7 +65,7 @@
       "properties": {"up_to_seq": {"type": "integer", "minimum": 0}}
     },
     "resync": {
-      "description": "The resume gap was wider than the replay window, so nothing is replayed: re-hydrate over the module's HTTP pagination and reconnect with the fresh last_seq. Not an error — the socket stays open, and there is no infinite rewind by design.",
+      "description": "Nothing is replayed: the resume gap (or a gap seen on the live path) is wider than the replay window, or the client's last_seq is ahead of the journal (gap is then negative, server_seq - last_seq). Re-hydrate over the module's HTTP pagination; live frames above server_seq keep coming on this socket. Not an error — the socket stays open, and there is no infinite rewind by design.",
       "type": "object",
       "required": ["gap", "window", "server_seq"],
       "properties": {

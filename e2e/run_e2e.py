@@ -45,6 +45,7 @@ REDIS_PORT = 6399
 WORKER_A = 8771
 WORKER_B = 8772
 STREAM = "e2e:ws:42"
+JOURNAL = "e2e:ws:43:journal"
 BULK = 100
 
 ENV = {
@@ -156,6 +157,75 @@ async def next_frame(socket, timeout=10):
         raw = json.loads(await asyncio.wait_for(socket.recv(), timeout))
         if raw["type"] not in ("ping", "pong"):
             return raw
+
+
+def append(port, count=1):
+    return requests.post(
+        f"http://127.0.0.1:{port}/append",
+        json={"stream": JOURNAL, "count": count},
+        timeout=60,
+    ).json()["seqs"]
+
+
+async def open_journal(port, token):
+    url = f"ws://127.0.0.1:{port}/ws/e2e/43/journal?token={token}"
+    return await websockets.connect(
+        url, origin=f"http://127.0.0.1:{port}", open_timeout=10
+    )
+
+
+async def journal_frames_until(socket, stop, timeout=10):
+    """Frames (signals and heartbeats excluded) until ``stop(frame)``."""
+    frames = []
+    while True:
+        frame = await next_frame(socket, timeout)
+        if frame["type"].startswith("beat."):
+            continue
+        frames.append(frame)
+        if stop(frame):
+            return frames
+
+
+async def resumable_scenarios(token):
+    # ── 5. resumable: a writer on B while the subscriber says hello on A ──
+    step("resumable: a row fanned out by worker B before the hello on A is not lost")
+    append(WORKER_B)  # seq 1: stored, nobody subscribed
+    socket = await open_journal(WORKER_A, token)  # accepted: in the group
+    append(WORKER_B)  # seq 2: fanned out before this socket's hello
+    # Barrier: a signal sent after seq 2 on the same stream. The channel
+    # layer keeps per-channel order, so once it arrives, frame 2 has been
+    # dispatched to the consumer on worker A.
+    emit(WORKER_B, {"stream": JOURNAL, "count": 1, "type": "beat.barrier"})
+    barrier = await next_frame(socket)
+    check(barrier["type"] == "beat.barrier", f"barrier signal arrived before hello: {barrier['type']}")
+    await socket.send(json.dumps({"v": 1, "type": "hello", "payload": {"last_seq": 0}}))
+    frames = await journal_frames_until(socket, lambda f: f["type"] == "replay_done")
+    kinds = [(f["type"], f.get("seq")) for f in frames]
+    check(kinds[0][0] == "welcome", f"welcome first: {kinds}")
+    check([s for t, s in kinds if t in ("replay", "live")] == [1, 2],
+          f"seq 1 and 2 each once, in order, before replay_done: {kinds}")
+    await socket.close()
+
+    step("resumable: a burst on B racing a hello on A arrives whole, once, in order")
+    socket = await open_journal(WORKER_A, token)
+    loop = asyncio.get_running_loop()
+    burst = loop.run_in_executor(None, append, WORKER_B, 40)
+    await socket.send(json.dumps({"v": 1, "type": "hello", "payload": {"last_seq": 0}}))
+    written = await burst
+    top = written[-1]
+    frames = await journal_frames_until(
+        socket, lambda f: f["type"] in ("replay", "live") and f.get("seq") == top
+    )
+    seqs = [f["seq"] for f in frames if f["type"] in ("replay", "live")]
+    check(frames[0]["type"] == "welcome", f"welcome first ({frames[0]['type']})")
+    check(seqs == list(range(1, top + 1)),
+          f"{len(seqs)} journal frames, gapless 1..{top}, no duplicate")
+    try:
+        stray = await journal_frames_until(socket, lambda f: True, timeout=2)
+        check(False, f"a frame after the last seq: {stray}")
+    except asyncio.TimeoutError:
+        check(True, "nothing after the last seq")
+    await socket.close()
 
 
 async def scenarios(token):
@@ -312,6 +382,7 @@ def main():
         workers = [start_worker(WORKER_A), start_worker(WORKER_B)]
 
         results = asyncio.run(scenarios(identity["token"]))
+        asyncio.run(resumable_scenarios(identity["token"]))
         print(json.dumps(results, indent=2))
     finally:
         for process in workers:

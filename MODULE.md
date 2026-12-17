@@ -25,7 +25,9 @@ everything the frame touches after that call lives here:
   forwarded **verbatim**.
 - `EphemeralStreamConsumer` — at-most-once fan-out to whoever is watching.
 - `ResumableStreamConsumer` — `hello{last_seq}` → `welcome` → replay → live,
-  `seq`-deduplicated, with a bounded window and a `resync` verdict beyond it.
+  `seq`-deduplicated and gapless per subscription (invariant under
+  "Consumer base classes"), with a bounded window and a `resync` verdict
+  beyond it.
 - Wire envelope v1, published as `schemas/wire/envelope.v1.json`.
 - Stream-key parsing and the group names keys map to. The key *canon* is the
   core's (`comm.stream_key`) and is re-exported, never re-implemented — a
@@ -67,9 +69,9 @@ Full table with sources in [CONFIG.MD](CONFIG.MD).
 | Key | Default | What it customizes |
 |---|---|---|
 | `HEARTBEAT_S` | `25` | Seconds between server `ping` frames. **Also** the JWT-`exp` re-check interval — `0` disables both (`realtime.W003`). |
-| `HEARTBEAT_TIMEOUT_S` | `10` | Grace period for the client's `pong` before close 4408. |
+| `HEARTBEAT_TIMEOUT_S` | `10` | Grace period for the client's `pong` before close 4408 (restarted while a handler holds the dispatcher), and the slow-reader limit: frames waiting and none taken for this long closes 4413. |
 | `MAX_REPLAY` | `500` | Replay window, and the `limit` handed to `get_replay_rows`. A wider gap answers a `resync` frame. |
-| `SEND_QUEUE_SIZE` | `100` | Per-socket outbound buffer before close 4413. |
+| `SEND_QUEUE_SIZE` | `100` | Per-socket outbound buffer. Protocol frames wait for room; a signal that finds it full is dropped. |
 | `AUTHORIZE_CACHE_S` | `30` | How long a subscription verdict is reused within one socket. |
 | `PRESENCE_TTL_S` | `60` | Presence lease length. Must stay above `HEARTBEAT_S` (`realtime.W006`); `0` disables the registry. |
 | `ALLOWED_ORIGINS` | `[]` | Exact origins **with port**. Empty disables the guard (`realtime.W002`). |
@@ -126,6 +128,65 @@ apply its per-object checks on the refetch.
 
 Declarative stream keys: set `module`, `scope_type`, `stream_key_kwarg` (and
 optionally `topic`), or override `async get_stream_key()`.
+
+**Delivery invariant (resumable), per subscription.** `welcome` precedes every
+journal frame. Every row `get_replay_rows` returns in `(last_seq, server_seq]`
+is sent before `replay_done`, exactly once. After it, journal frames go out
+once each, in ascending `seq`. Nothing follows a `kick`. How the class keeps
+it:
+
+- The socket joins the group at accept, so live frames can arrive before the
+  `hello` is handled. They are not sent: under store-first their rows are in
+  the journal the replay reads. Only the highest such `seq` is remembered; if
+  the replay read did not reach it (a lagging replica), a journal read up to
+  it follows `replay_done`.
+- The cursor is what the client named in `hello` (also on a re-hello), raised
+  to `server_seq` once the replay or the `resync` is out. It never moves on a
+  frame the client did not get. A `last_seq` above `server_seq` answers
+  `resync` (negative `gap`) and the cursor becomes `server_seq`.
+- A live frame with `seq > cursor + 1` first reads `(cursor, seq)` from
+  `get_replay_rows` and sends those rows as `live`. That happens only for a
+  frame that arrives out of order, after a lost fan-out, or after a `seq` used
+  without a fan-out on this stream; numbers a journal frees (chat's `rev_seq`
+  after an edit) sit below the cursor and cost nothing. Reads are per socket.
+  A range wider than `MAX_REPLAY` answers `resync`; a failed read closes 1011.
+- Outbound, one queue (`SEND_QUEUE_SIZE`) and one writer:
+  - **Paced** (the producer waits for room): every frame `send_frame` builds:
+    `welcome`, `replay`, `replay_done`, `resync`, `live`, `pong`, and the
+    heartbeat's `ping` (one at a time). A resume of up to `MAX_REPLAY` rows,
+    and the live frames behind it, reach a slow but moving reader whole.
+  - **Lossy** (dropped when the queue is full): signals and protocol errors.
+    A signal is at-most-once by contract and the truth is behind REST; making
+    a signal flood wait would stall journal delivery behind it.
+  - **Final**: `kick` and the `error{unauthorized}` before 4403. Producers
+    stop, frames queued but not taken are discarded, the final frame goes
+    next, and the writer sends nothing after it.
+  - **The one slow-reader rule**: frames are waiting and the writer has taken
+    none for `HEARTBEAT_TIMEOUT_S` -> close 4413. Any close ends every wait.
+- Liveness: the pong deadline runs from the moment the `ping` left the queue,
+  and restarts once the dispatcher is free, because a pong is handled only
+  between two handlers (a long replay or a slow journal read holds it). A
+  dead reader meanwhile stops taking frames and is closed 4413.
+- A `revoke` is a group event, handled after an in-flight `hello` finishes
+  (at most the rest of a `MAX_REPLAY` replay on the wire; the periodic
+  re-authorization, every `AUTHORIZE_CACHE_S`, does not wait for it). What
+  the user then gets: the frames already taken by the writer, the `kick`,
+  close 4410.
+
+**Precondition (the module's).** A row is visible to `get_replay_rows` before
+any higher `seq` is fanned out: `seq` allocation is serialized with the
+commit, as chat's row lock on `Conversation.last_seq` held to the commit
+does. Otherwise: writer A allocates 2, writer B allocates 3 and commits and
+fans out first; this socket reads `(1, 3)` from the journal, finds nothing,
+moves its cursor to 3, and row 2 (committed a moment later) is dropped as
+already covered: lost to this subscription until the client reconnects.
+
+**Limit.** A lost fan-out of the newest row is recovered only by the next
+frame on the stream or by a reconnect; there is no periodic catch-up.
+
+A client that never sends `hello` therefore receives signals but no journal
+frame. Pinned by `tests/test_replay_ordering.py` on the in-memory and the
+Redis layer.
 
 **Store-first is the module's job**, not something the base class can enforce:
 write the row, then `deliver_frame(...)` on commit. Then a dropped socket costs
@@ -202,7 +263,7 @@ break, and that is where it surfaces.
 | 4404 | `stream_unknown` | The URL did not resolve to a servable stream |
 | 4408 | `heartbeat_timeout` | No `pong` in the window |
 | 4410 | `revoked` | Rights withdrawn while connected (a `kick` frame precedes it) |
-| 4413 | `overflow` | Client too slow; send queue overflowed |
+| 4413 | `overflow` | Client too slow: frames waiting and none taken for `HEARTBEAT_TIMEOUT_S` |
 | 4503 | `data_home_unavailable` | Tenant data home unresolvable (L2+ isolation) |
 
 Terminal close codes, `TERMINAL_CLOSE_CODES`: `4403`, `4404`, `4410` — a client
