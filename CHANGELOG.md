@@ -4,7 +4,7 @@ All notable changes to stapel-realtime are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Pre-1.0 semver: **minor = breaking**, patch = compatible.
 
-## [Unreleased]
+## [0.3.0] — 2026-12-17
 
 ### Changed (breaking) — a resumable socket sends no journal frame before `hello`
 
