@@ -57,17 +57,31 @@ sockets is 50 reads.
 Not covered: a lost fan-out of the *last* row is recovered only by the next
 frame on the stream or by a reconnect; there is no periodic catch-up.
 
+### Changed — one slow-reader rule; protocol frames wait, signals drop
+
+- 4413 now means: frames are waiting and the writer has taken none for
+  `HEARTBEAT_TIMEOUT_S`. It used to mean "the queue filled once", which
+  closed a slow but healthy reader, and closed a flooded one at once; a
+  stalled reader is now closed after `HEARTBEAT_TIMEOUT_S` (10 s by default).
+- Every frame `send_frame` builds waits for room in the queue (`welcome`,
+  `replay`, `replay_done`, `resync`, `live`, `pong`, `ping`). Signals and
+  protocol errors are dropped when the queue is full: signals are
+  at-most-once by contract. A `kick` (and the `error` before 4403) discards
+  the frames still queued and goes next; nothing follows it.
+- The pong deadline runs from the moment the `ping` left the queue and
+  restarts while a handler holds the dispatcher, so a long replay or a slow
+  journal read is not a 4408. One ping at a time.
+
 ### Fixed — a resume of 99 rows or more no longer closes 4413 with nothing sent
 
 The replay queued every frame without waiting for the writer, so `welcome`,
 the rows and `replay_done` overflowed the per-socket queue
 (`SEND_QUEUE_SIZE`, 100) at 99 rows: the socket closed 4413 before a single
 frame reached the wire, and the client reconnected with the same cursor
-forever. Replay and gap-read frames are now paced (the producer waits for the
-writer). Live traffic is not, so a reader that falls behind still ends in
-4413, and a paced wait that sees no progress for `HEARTBEAT_TIMEOUT_S` closes
-4413 too. Any close (heartbeat, token expiry, failed re-authorization) ends
-the wait at once, and nothing is written after a close frame.
+forever. On a slow link the live frame or the heartbeat `ping` right after a
+long replay found the queue full and closed it the same way; with
+`HEARTBEAT_S` at its default a replay longer than about 25 s on a slow link
+could not finish. All of these now wait for the writer (above).
 
 ### Fixed — an `exp` that can never pass no longer admits a socket for good
 

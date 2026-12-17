@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 import random
+import time
 
 import pytest
 from asgiref.sync import sync_to_async
@@ -69,7 +70,7 @@ class GatedConsumer(ResumableStreamConsumer):
     instances: list = []
 
     async def connect(self):
-        type(self).instances.append(self)
+        GatedConsumer.instances.append(self)
         await super().connect()
 
     async def get_server_seq(self) -> int:
@@ -78,20 +79,20 @@ class GatedConsumer(ResumableStreamConsumer):
         return JOURNAL[-1].seq if JOURNAL else 0
 
     async def get_replay_rows(self, after_seq, limit):
-        budget = type(self).reads_before_failure
+        budget = GatedConsumer.reads_before_failure
         if budget is not None:
             if budget <= 0:
                 raise RuntimeError("journal unavailable")
-            type(self).reads_before_failure = budget - 1
+            GatedConsumer.reads_before_failure = budget - 1
         snapshot = [row for row in JOURNAL if row.seq > after_seq]
-        upto = type(self).next_read_upto
+        upto = GatedConsumer.next_read_upto
         if upto is not None:
-            type(self).next_read_upto = None
+            GatedConsumer.next_read_upto = None
             snapshot = [row for row in snapshot if row.seq <= upto]
         snapshot = snapshot[:limit]
-        hook = type(self).on_replay_read
+        hook = GatedConsumer.on_replay_read
         if hook is not None:
-            type(self).on_replay_read = None
+            GatedConsumer.on_replay_read = None
             await hook()
         return snapshot
 
@@ -487,12 +488,15 @@ class TestBurstsAgainstTheSendQueue:
         StalledWriter.stall = asyncio.Event()
         try:
             socket = await open_stream(StalledWriter, user=user, url_kwargs=CONV_KWARGS)
+            started = time.monotonic()
             await socket.send(wire.HELLO, {"last_seq": 0})
             frames, code = await receive_until_close(socket)
+            elapsed = time.monotonic() - started
         finally:
             StalledWriter.stall.set()
             StalledWriter.stall = None
         assert code == 4413
+        assert elapsed < 3, f"closed after {elapsed:.1f}s, HEARTBEAT_TIMEOUT_S is 1"
         assert frames == []
         assert GatedConsumer.instances[-1]._closing
 
@@ -699,4 +703,122 @@ class TestInterleavings:
         assert await socket.receive_nothing(timeout=0.5)
         await publish(3)
         assert journal_seqs(await collect(socket)) == [2, 3]
+        await socket.close()
+
+
+# ── a slow but healthy wire ──────────────────────────────────────────────
+
+
+class SlowWire(GatedConsumer):
+    """Each frame takes ``delay`` seconds to leave: a slow, moving reader."""
+
+    delay: float = 0.0
+
+    async def send_json(self, content, close=False):
+        await asyncio.sleep(type(self).delay)
+        await super().send_json(content, close=close)
+
+
+async def read_answering_pings(socket, stop, timeout: float = 10):
+    """Frames until ``stop(frame)``, answering every ping as a client does;
+    raises if the socket closes first."""
+    frames = []
+    while True:
+        out = await socket.communicator.receive_output(timeout=timeout)
+        assert out["type"] != "websocket.close", (out, [(f.type, f.seq) for f in frames])
+        frame = wire.parse_frame(json.loads(out["text"]))
+        if frame.type == wire.PING:
+            await socket.send(wire.PONG)
+            continue
+        frames.append(frame)
+        if stop(frame):
+            return frames
+
+
+class TestSlowHealthyWire:
+    async def test_a_live_frame_right_after_a_long_replay_waits_its_turn(
+        self, user, layer, settings
+    ):
+        """The replay ends with the queue full; the live frame behind it is
+        paced like the replay, not overflowed into a 4413."""
+        settings.STAPEL_REALTIME = DEFAULT_QUEUE
+        for n in range(1, 151):
+            JOURNAL.append(row(n))
+
+        async def live_at_once():
+            await publish(151)
+
+        GatedConsumer.on_replay_read = live_at_once
+        SlowWire.delay = 0.003
+        socket = await open_stream(SlowWire, user=user, url_kwargs=CONV_KWARGS)
+        await socket.send(wire.HELLO, {"last_seq": 0})
+        frames = await read_answering_pings(
+            socket, lambda f: f.type == wire.LIVE and f.seq == 151
+        )
+        assert_welcome_first(frames)
+        assert wire.REPLAY_DONE in [f.type for f in frames]
+        assert journal_seqs(frames) == list(range(1, 152))
+        await socket.close()
+
+    async def test_heartbeats_on_a_slow_link_do_not_kill_a_long_replay(
+        self, user, layer, settings
+    ):
+        """Pings while the replay holds the dispatcher: the client answers,
+        the answers wait behind the replay, and nothing closes 4408/4413."""
+        settings.STAPEL_REALTIME = {**DEFAULT_QUEUE, "HEARTBEAT_S": 1, "HEARTBEAT_TIMEOUT_S": 1}
+        for n in range(1, 301):
+            JOURNAL.append(row(n))
+        SlowWire.delay = 0.01  # 300 rows: about three seconds on the wire
+        socket = await open_stream(SlowWire, user=user, url_kwargs=CONV_KWARGS)
+        await socket.send(wire.HELLO, {"last_seq": 0})
+        frames = await read_answering_pings(socket, lambda f: f.type == wire.REPLAY_DONE)
+        assert journal_seqs(frames) == list(range(1, 301))
+
+        await publish(301)
+        frames = await read_answering_pings(socket, lambda f: f.seq == 301)
+        assert journal_seqs(frames) == [301]
+        await socket.close()
+
+    async def test_a_revoke_during_a_slow_replay_discards_the_rest_and_kicks(
+        self, user, layer, settings
+    ):
+        """What the user gets: the replay frames already on the wire, then
+        the kick next, then 4410. Queued, unsent rows are discarded."""
+        settings.STAPEL_REALTIME = DEFAULT_QUEUE
+        for n in range(1, 151):
+            JOURNAL.append(row(n))
+
+        async def revoke_now():
+            await sync_to_async(delivery.revoke)(STREAM, user.pk)
+
+        GatedConsumer.on_replay_read = revoke_now
+        SlowWire.delay = 0.02
+        socket = await open_stream(SlowWire, user=user, url_kwargs=CONV_KWARGS)
+        await socket.send(wire.HELLO, {"last_seq": 0})
+        frames, code = await receive_until_close(socket)
+
+        assert code == CLOSE_REVOKED
+        assert frames[-1].type == wire.KICK
+        seqs = journal_seqs(frames)
+        assert seqs == list(range(1, len(seqs) + 1))
+        assert len(seqs) < 150
+
+    async def test_a_slow_journal_read_holding_the_dispatcher_is_not_a_dead_client(
+        self, user, layer, settings
+    ):
+        """A ping goes out while the replay read is still running; the pong
+        cannot be handled until the read returns. That is not a 4408."""
+        settings.STAPEL_REALTIME = {**DEFAULT_QUEUE, "HEARTBEAT_S": 1, "HEARTBEAT_TIMEOUT_S": 1}
+        JOURNAL.extend([row(1), row(2)])
+
+        async def slow_read():
+            await asyncio.sleep(3.5)  # the journal query, not a synchronization
+
+        GatedConsumer.on_replay_read = slow_read
+        socket = await open_stream(GatedConsumer, user=user, url_kwargs=CONV_KWARGS)
+        await socket.send(wire.HELLO, {"last_seq": 0})
+        frames = await read_answering_pings(socket, lambda f: f.type == wire.REPLAY_DONE)
+        assert journal_seqs(frames) == [1, 2]
+        await publish(3)
+        frames = await read_answering_pings(socket, lambda f: f.seq == 3)
         await socket.close()

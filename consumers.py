@@ -118,6 +118,10 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
         self._writer_task: asyncio.Task | None = None
         self._heartbeat_task: asyncio.Task | None = None
         self._reauthorize_task: asyncio.Task | None = None
+        self._wire_progress_at = time.monotonic()
+        self._wire_closed = False
+        self._final_sent = False
+        self._ping_taken = asyncio.Event()
         self._outbox: asyncio.Queue = asyncio.Queue(
             maxsize=max(1, int(realtime_settings.SEND_QUEUE_SIZE))
         )
@@ -170,7 +174,12 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
 
     async def disconnect(self, code):
         self._closing = True
-        for task in (self._heartbeat_task, self._writer_task, self._reauthorize_task):
+        for task in (
+            self._heartbeat_task,
+            self._writer_task,
+            self._reauthorize_task,
+            getattr(self, "_stall_task", None),
+        ):
             if task is not None:
                 task.cancel()
         session = getattr(self, "_presence_session", None)
@@ -273,8 +282,12 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
     async def _lost_access(self) -> None:
         """Say why, then close 4403 — terminal: the same credentials will not
         get back in until the user's rights change."""
-        await self._error(
-            wire.ERROR_UNAUTHORIZED, "no longer authorized for this stream"
+        await self._final_frame(
+            wire.error_frame(
+                wire.ERROR_UNAUTHORIZED,
+                "no longer authorized for this stream",
+                stream=self.stream_key,
+            )
         )
         await self._drain_then_close(CLOSE_FORBIDDEN)
 
@@ -323,8 +336,12 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
         target = event.get("user_id")
         if target is not None and str(target) != str(self._user_id()):
             return
-        await self.send_frame(
-            wire.KICK, {"reason": event.get("reason") or "access_revoked"}
+        await self._final_frame(
+            wire.frame(
+                wire.KICK,
+                {"reason": event.get("reason") or "access_revoked"},
+                stream=self.stream_key,
+            )
         )
         await self._drain_then_close(CLOSE_REVOKED)
 
@@ -351,20 +368,35 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
         self._wire_closed = True
         await super().close(*args, **kwargs)
 
-    async def send_frame(
-        self,
-        frame_type: str,
-        payload: dict[str, Any] | None = None,
-        *,
-        seq=None,
-        paced: bool = False,
-    ) -> bool:
-        """Queue one envelope. Deduplicates journal frames by ``seq``.
+    async def dispatch(self, message):
+        """Track whether a handler holds the dispatcher (see the heartbeat)."""
+        idle = self._idle_event()
+        self.__dict__["_busy"] = self.__dict__.get("_busy", 0) + 1
+        idle.clear()
+        try:
+            await super().dispatch(message)
+        finally:
+            self.__dict__["_busy"] -= 1
+            if not self.__dict__["_busy"]:
+                idle.set()
 
-        ``paced`` is for bounded bursts (a replay, a gap read): the producer
-        waits for the writer instead of overflowing the queue. Unbounded
-        traffic (live fan-out, signals, pings) is never paced, so a slow
-        reader still ends in 4413. False when the socket is closing.
+    def _idle_event(self) -> asyncio.Event:
+        event = self.__dict__.get("_idle")
+        if event is None:
+            event = self.__dict__["_idle"] = asyncio.Event()
+            event.set()
+        return event
+
+    async def send_frame(
+        self, frame_type: str, payload: dict[str, Any] | None = None, *, seq=None
+    ) -> bool:
+        """Queue one envelope, waiting for room. Deduplicates journal frames by ``seq``.
+
+        Every protocol frame is paced: the caller waits for the writer rather
+        than overflowing the queue, so a burst of any size up to
+        ``MAX_REPLAY`` and the live traffic after it reach a slow but moving
+        reader whole. The wait ends the moment the socket starts closing.
+        False when it is closing.
         """
         if seq is not None:
             seq = int(seq)
@@ -372,41 +404,32 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
                 return True  # already sent — the replay/live overlap after a resume
             self._max_seq_sent = seq
         envelope = wire.frame(frame_type, payload, seq=seq, stream=self.stream_key)
-        if paced:
-            return await self._enqueue_paced(envelope)
-        await self._enqueue(envelope)
-        return not self._closing
+        return await self._enqueue_paced(envelope)
 
     async def _error(self, code: str, message: str) -> None:
         await self._enqueue(wire.error_frame(code, message, stream=self.stream_key))
 
     async def _enqueue(self, envelope: dict) -> None:
-        """Backpressure lives here: the producer never waits on a slow client.
+        """Lossy and non-blocking: signals and protocol errors.
 
-        A full queue means this socket's reader has fallen behind by
-        ``SEND_QUEUE_SIZE`` frames. The substrate drops the socket (4413)
-        instead of buffering without bound or blocking the fan-out — the
-        client reconnects and resyncs by its own mechanics (substrate §1.8).
+        A signal is at-most-once by contract and the truth is behind REST, so
+        one that finds the queue full is dropped rather than making a flood
+        stall the consumer or closing a reader that is still taking frames.
+        A reader that has stopped is closed by the stall watch (4413).
         """
         if self._closing:
             return
         try:
             self._outbox.put_nowait(envelope)
         except asyncio.QueueFull:
-            logger.info(
-                "realtime: %s overflowed its send queue; closing 4413", self.stream_key
+            self._watch_stall()
+            logger.debug(
+                "realtime: %s send queue full; dropped a %s frame",
+                self.stream_key,
+                envelope.get("type"),
             )
-            self._closing = True
-            await self.close(code=CLOSE_OVERFLOW)
 
     async def _enqueue_paced(self, envelope: dict) -> bool:
-        """Wait for room in the queue, for at most ``HEARTBEAT_TIMEOUT_S``.
-
-        Ends early, without queueing, the moment the socket starts closing
-        (a heartbeat timeout, an expired token, a failed re-authorization).
-        A reader that takes no frame for that long is the slow reader 4413
-        exists for, so the wait cannot hold the consumer forever.
-        """
         if self._closing:
             return False
         try:
@@ -414,31 +437,73 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
             return True
         except asyncio.QueueFull:
             pass
+        self._watch_stall()
         put = asyncio.ensure_future(self._outbox.put(envelope))
         stop = asyncio.ensure_future(self.__dict__["_closing_event"].wait())
-        stall = max(1.0, float(realtime_settings.HEARTBEAT_TIMEOUT_S))
         try:
-            await asyncio.wait({put, stop}, timeout=stall, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({put, stop}, return_when=asyncio.FIRST_COMPLETED)
         finally:
             stop.cancel()
             if not put.done():
                 put.cancel()
-        if put.done() and not put.cancelled() and not self._closing:
-            return True
-        if not self._closing:
-            logger.info(
-                "realtime: %s took no frame for %.0fs; closing 4413",
-                self.stream_key,
-                stall,
-            )
-            await self.close(code=CLOSE_OVERFLOW)
-        return False
+        return put.done() and not put.cancelled() and not self._closing
+
+    async def _final_frame(self, envelope: dict) -> None:
+        """Make ``envelope`` the next and the last frame on the wire.
+
+        Producers stop first; frames queued but not yet taken are discarded
+        (a reader that lost access gets nothing more of the stream), and the
+        writer drops anything a producer still slips in behind it.
+        """
+        if getattr(self, "_wire_closed", False):
+            return
+        self._closing = True
+        while True:
+            try:
+                self._outbox.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            self._outbox.task_done()
+        self._final_envelope = envelope
+        self._outbox.put_nowait(envelope)
+
+    def _stall_limit(self) -> float:
+        return max(1.0, float(realtime_settings.HEARTBEAT_TIMEOUT_S))
+
+    def _watch_stall(self) -> None:
+        task = getattr(self, "_stall_task", None)
+        if task is None or task.done():
+            self._stall_task = asyncio.create_task(self._stall_watch())
+
+    async def _stall_watch(self) -> None:
+        """The one slow-reader rule: frames are waiting and the writer has
+        taken none for ``HEARTBEAT_TIMEOUT_S`` -> close 4413."""
+        limit = self._stall_limit()
+        since = time.monotonic()
+        while not self._closing:
+            await asyncio.sleep(max(0.0, since + limit - time.monotonic()))
+            if self._closing or self._outbox.empty():
+                return
+            progress = self._wire_progress_at
+            if progress <= since:
+                logger.info(
+                    "realtime: %s took no frame for %.0fs; closing 4413",
+                    self.stream_key,
+                    limit,
+                )
+                await self.close(code=CLOSE_OVERFLOW)
+                return
+            since = progress
 
     async def _writer_loop(self):
         while True:
             envelope = await self._outbox.get()
-            if getattr(self, "_wire_closed", False):
-                # Nothing goes on the wire after the close frame.
+            self._wire_progress_at = time.monotonic()
+            if envelope is getattr(self, "_ping_envelope", None):
+                self._ping_taken.set()
+            if getattr(self, "_wire_closed", False) or self._final_sent:
+                # Nothing goes on the wire after the close frame or the
+                # final kick/error.
                 self._outbox.task_done()
                 continue
             try:
@@ -451,6 +516,8 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
                 logger.debug("realtime: send failed", exc_info=True)
                 self._outbox.task_done()
                 return
+            if envelope is getattr(self, "_final_envelope", None):
+                self._final_sent = True
             self._outbox.task_done()
 
     async def _drain_then_close(self, code: int) -> None:
@@ -469,7 +536,7 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
     # ── heartbeat + token expiry ─────────────────────────────────────────
 
     async def _heartbeat_loop(self, interval: float):
-        timeout = max(1.0, float(realtime_settings.HEARTBEAT_TIMEOUT_S))
+        timeout = self._stall_limit()
         while True:
             await asyncio.sleep(interval)
             if self._closing:
@@ -487,18 +554,54 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
                     self._presence_session,
                     family=self.presence_family(),
                 )
+            # One ping at a time: this loop does not send the next before the
+            # previous one is answered.
             self._pong_pending = True
-            await self.send_frame(wire.PING)
-            await asyncio.sleep(timeout)
-            if self._closing:
+            self._ping_taken.clear()
+            ping = wire.frame(wire.PING, None, stream=self.stream_key)
+            self._ping_envelope = ping
+            if not await self._enqueue_paced(ping):
                 return
-            if self._pong_pending:
-                self._closing = True
-                await self.close(code=CLOSE_HEARTBEAT_TIMEOUT)
+            if not await self._until(self._ping_taken):
+                return
+            if not await self._pong_within(timeout):
                 return
             if self._token_expired():
                 await self._close_expired()
                 return
+
+    async def _until(self, event: asyncio.Event) -> bool:
+        """Wait for ``event``; False if the socket starts closing first."""
+        done = asyncio.ensure_future(event.wait())
+        stop = asyncio.ensure_future(self.__dict__["_closing_event"].wait())
+        try:
+            await asyncio.wait({done, stop}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            done.cancel()
+            stop.cancel()
+        return not self._closing
+
+    async def _pong_within(self, timeout: float) -> bool:
+        """The pong deadline runs from the moment the ping left the queue.
+
+        A pong is handled only between two handlers, so while one holds the
+        dispatcher (a long replay) the answer may be waiting behind it: the
+        deadline restarts once the dispatcher is free. A reader that is dead
+        meanwhile stops taking frames, and the stall watch closes it 4413.
+        """
+        while True:
+            await asyncio.sleep(timeout)
+            if self._closing:
+                return False
+            if not self._pong_pending:
+                return True
+            if self.__dict__.get("_busy"):
+                if not await self._until(self._idle_event()):
+                    return False
+                continue
+            self._closing = True
+            await self.close(code=CLOSE_HEARTBEAT_TIMEOUT)
+            return False
 
     # ── periodic re-authorization ────────────────────────────────────────
 
@@ -674,8 +777,8 @@ class ResumableStreamConsumer(BaseStreamConsumer):
     ``Conversation.last_seq`` is). Otherwise a gap read can run before the
     lower row commits, and that row is lost to this subscription.
 
-    Replay and gap reads are paced (the producer waits for the writer);
-    live traffic is not, so a slow reader still ends in 4413.
+    Every journal frame is paced (the producer waits for the writer); a
+    reader that stops taking frames is closed 4413 by the stall watch.
     """
 
     async def connect(self):
@@ -709,7 +812,7 @@ class ResumableStreamConsumer(BaseStreamConsumer):
         # The client's word is the cursor, also on a re-hello: what this
         # socket sent earlier is not what the client says it holds.
         self._max_seq_sent = last_seq
-        if not await self.send_frame(wire.WELCOME, {"server_seq": server_seq}, paced=True):
+        if not await self.send_frame(wire.WELCOME, {"server_seq": server_seq}):
             return
 
         limit = int(realtime_settings.MAX_REPLAY)
@@ -726,7 +829,6 @@ class ResumableStreamConsumer(BaseStreamConsumer):
                     "window": limit,
                     "server_seq": server_seq,
                 },
-                paced=True,
             ):
                 return
             self._max_seq_sent = server_seq
@@ -736,11 +838,11 @@ class ResumableStreamConsumer(BaseStreamConsumer):
                 return
             for row in rows:
                 if not await self.send_frame(
-                    wire.REPLAY, row.payload, seq=row.seq, paced=True
+                    wire.REPLAY, row.payload, seq=row.seq
                 ):
                     return
             if not await self.send_frame(
-                wire.REPLAY_DONE, {"up_to_seq": server_seq}, paced=True
+                wire.REPLAY_DONE, {"up_to_seq": server_seq}
             ):
                 return
             # Rows <= server_seq the replay did not return do not exist for
@@ -787,7 +889,6 @@ class ResumableStreamConsumer(BaseStreamConsumer):
             if not await self.send_frame(
                 wire.RESYNC,
                 {"gap": missing, "window": limit, "server_seq": seq - 1},
-                paced=True,
             ):
                 return False
             self._max_seq_sent = seq - 1
@@ -807,7 +908,7 @@ class ResumableStreamConsumer(BaseStreamConsumer):
             return False
         for row in rows:
             if row.seq < seq and not await self.send_frame(
-                wire.LIVE, row.payload, seq=row.seq, paced=True
+                wire.LIVE, row.payload, seq=row.seq
             ):
                 return False
         self._max_seq_sent = max(self._max_seq_sent, seq - 1)

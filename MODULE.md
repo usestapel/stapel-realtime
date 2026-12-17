@@ -69,9 +69,9 @@ Full table with sources in [CONFIG.MD](CONFIG.MD).
 | Key | Default | What it customizes |
 |---|---|---|
 | `HEARTBEAT_S` | `25` | Seconds between server `ping` frames. **Also** the JWT-`exp` re-check interval — `0` disables both (`realtime.W003`). |
-| `HEARTBEAT_TIMEOUT_S` | `10` | Grace period for the client's `pong` before close 4408. |
+| `HEARTBEAT_TIMEOUT_S` | `10` | Grace period for the client's `pong` before close 4408 (restarted while a handler holds the dispatcher), and the slow-reader limit: frames waiting and none taken for this long closes 4413. |
 | `MAX_REPLAY` | `500` | Replay window, and the `limit` handed to `get_replay_rows`. A wider gap answers a `resync` frame. |
-| `SEND_QUEUE_SIZE` | `100` | Per-socket outbound buffer before close 4413. |
+| `SEND_QUEUE_SIZE` | `100` | Per-socket outbound buffer. Protocol frames wait for room; a signal that finds it full is dropped. |
 | `AUTHORIZE_CACHE_S` | `30` | How long a subscription verdict is reused within one socket. |
 | `PRESENCE_TTL_S` | `60` | Presence lease length. Must stay above `HEARTBEAT_S` (`realtime.W006`); `0` disables the registry. |
 | `ALLOWED_ORIGINS` | `[]` | Exact origins **with port**. Empty disables the guard (`realtime.W002`). |
@@ -150,13 +150,28 @@ it:
   without a fan-out on this stream; numbers a journal frees (chat's `rev_seq`
   after an edit) sit below the cursor and cost nothing. Reads are per socket.
   A range wider than `MAX_REPLAY` answers `resync`; a failed read closes 1011.
-- Replay, `resync` and gap-read frames are paced: the producer waits for the
-  writer, so a resume of up to `MAX_REPLAY` rows fits any `SEND_QUEUE_SIZE`.
-  Live frames, signals and pings are not paced, so a reader that falls behind
-  still closes 4413; a paced wait with no progress for `HEARTBEAT_TIMEOUT_S`
-  closes 4413 as well. Any close ends the wait, and the writer sends nothing
-  after a close frame. A `revoke` is a group event, so it is handled after an
-  in-flight `hello` finishes; it is still the last frame.
+- Outbound, one queue (`SEND_QUEUE_SIZE`) and one writer:
+  - **Paced** (the producer waits for room): every frame `send_frame` builds:
+    `welcome`, `replay`, `replay_done`, `resync`, `live`, `pong`, and the
+    heartbeat's `ping` (one at a time). A resume of up to `MAX_REPLAY` rows,
+    and the live frames behind it, reach a slow but moving reader whole.
+  - **Lossy** (dropped when the queue is full): signals and protocol errors.
+    A signal is at-most-once by contract and the truth is behind REST; making
+    a signal flood wait would stall journal delivery behind it.
+  - **Final**: `kick` and the `error{unauthorized}` before 4403. Producers
+    stop, frames queued but not taken are discarded, the final frame goes
+    next, and the writer sends nothing after it.
+  - **The one slow-reader rule**: frames are waiting and the writer has taken
+    none for `HEARTBEAT_TIMEOUT_S` -> close 4413. Any close ends every wait.
+- Liveness: the pong deadline runs from the moment the `ping` left the queue,
+  and restarts once the dispatcher is free, because a pong is handled only
+  between two handlers (a long replay or a slow journal read holds it). A
+  dead reader meanwhile stops taking frames and is closed 4413.
+- A `revoke` is a group event, handled after an in-flight `hello` finishes
+  (at most the rest of a `MAX_REPLAY` replay on the wire; the periodic
+  re-authorization, every `AUTHORIZE_CACHE_S`, does not wait for it). What
+  the user then gets: the frames already taken by the writer, the `kick`,
+  close 4410.
 
 **Precondition (the module's).** A row is visible to `get_replay_rows` before
 any higher `seq` is fanned out: `seq` allocation is serialized with the
@@ -248,7 +263,7 @@ break, and that is where it surfaces.
 | 4404 | `stream_unknown` | The URL did not resolve to a servable stream |
 | 4408 | `heartbeat_timeout` | No `pong` in the window |
 | 4410 | `revoked` | Rights withdrawn while connected (a `kick` frame precedes it) |
-| 4413 | `overflow` | Client too slow; send queue overflowed |
+| 4413 | `overflow` | Client too slow: frames waiting and none taken for `HEARTBEAT_TIMEOUT_S` |
 | 4503 | `data_home_unavailable` | Tenant data home unresolvable (L2+ isolation) |
 
 Terminal close codes, `TERMINAL_CLOSE_CODES`: `4403`, `4404`, `4410` — a client

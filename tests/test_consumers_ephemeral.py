@@ -231,6 +231,16 @@ class TestRevoke:
         assert await b.wait_closed() == CLOSE_REVOKED
 
 
+class SlowConsumer(OpenConsumer):
+    """A wire that moves, slowly."""
+
+    delay: float = 0.0
+
+    async def send_json(self, content, close=False):
+        await asyncio.sleep(type(self).delay)
+        await super().send_json(content, close=close)
+
+
 class StalledConsumer(OpenConsumer):
     """A socket whose wire has stopped moving — a genuinely slow reader."""
 
@@ -245,19 +255,50 @@ class TestBackpressure:
     async def test_a_stalled_wire_drops_the_socket_instead_of_buffering(
         self, user, settings
     ):
-        """The producer never waits on a slow client (substrate 1.8)."""
-        settings.STAPEL_REALTIME = {"HEARTBEAT_S": 3600, "SEND_QUEUE_SIZE": 4}
+        """Frames waiting and none taken for HEARTBEAT_TIMEOUT_S: 4413."""
+        settings.STAPEL_REALTIME = {
+            "HEARTBEAT_S": 3600,
+            "HEARTBEAT_TIMEOUT_S": 1,
+            "SEND_QUEUE_SIZE": 4,
+        }
         StalledConsumer.gate = asyncio.Event()
         socket = await open_stream(StalledConsumer, user=user, url_kwargs=WS_KWARGS)
+        started = time.monotonic()
         for i in range(50):
             await sync_to_async(delivery.deliver)(
                 STREAM, signal_frame(signal_type="flood", i=i)
             )
             await asyncio.sleep(0)
-        message = await socket.communicator.receive_output(timeout=2)
+        message = await socket.communicator.receive_output(timeout=3)
         assert message["type"] == "websocket.close"
         assert message["code"] == CLOSE_OVERFLOW
+        assert time.monotonic() - started < 3
         StalledConsumer.gate.set()
+
+    async def test_a_signal_flood_on_a_moving_wire_drops_signals_not_the_socket(
+        self, user, settings
+    ):
+        """Signals are at-most-once: on a full queue the signal goes, the
+        reader that is still taking frames stays."""
+        settings.STAPEL_REALTIME = {
+            "HEARTBEAT_S": 3600,
+            "HEARTBEAT_TIMEOUT_S": 1,
+            "SEND_QUEUE_SIZE": 4,
+        }
+        SlowConsumer.delay = 0.01
+        socket = await open_stream(SlowConsumer, user=user, url_kwargs=WS_KWARGS)
+        for i in range(50):
+            await sync_to_async(delivery.deliver)(
+                STREAM, signal_frame(signal_type="flood", i=i)
+            )
+        received = []
+        while not await socket.receive_nothing(timeout=0.5):
+            received.append((await socket.receive()).payload["i"])
+        assert 4 <= len(received) < 50
+        assert received == sorted(received)
+        await sync_to_async(delivery.deliver)(STREAM, signal_frame(signal_type="after"))
+        assert (await socket.receive()).type == "after"
+        await socket.close()
 
     async def test_a_draining_reader_receives_the_whole_burst(self, user, settings):
         settings.STAPEL_REALTIME = {"HEARTBEAT_S": 3600, "SEND_QUEUE_SIZE": 4}
