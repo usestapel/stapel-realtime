@@ -136,20 +136,42 @@ once each, in ascending `seq`. Nothing follows a `kick`. How the class keeps
 it:
 
 - The socket joins the group at accept, so live frames can arrive before the
-  `hello` is handled. They are held, not sent, and go through the live path
-  after the replay (dedup below).
+  `hello` is handled. They are not sent: under store-first their rows are in
+  the journal the replay reads. Only the highest such `seq` is remembered; if
+  the replay read did not reach it (a lagging replica), a journal read up to
+  it follows `replay_done`.
 - The cursor is what the client named in `hello` (also on a re-hello), raised
   to `server_seq` once the replay or the `resync` is out. It never moves on a
-  frame the client did not get.
+  frame the client did not get. A `last_seq` above `server_seq` answers
+  `resync` (negative `gap`) and the cursor becomes `server_seq`.
 - A live frame with `seq > cursor + 1` first reads `(cursor, seq)` from
-  `get_replay_rows` and sends those rows as `live`. A journal that skips
-  numbers (chat's `rev_seq`) pays one read per skipped range; a range wider
-  than `MAX_REPLAY` answers `resync`; a failed read closes 1011.
+  `get_replay_rows` and sends those rows as `live`. That happens only for a
+  frame that arrives out of order, after a lost fan-out, or after a `seq` used
+  without a fan-out on this stream; numbers a journal frees (chat's `rev_seq`
+  after an edit) sit below the cursor and cost nothing. Reads are per socket.
+  A range wider than `MAX_REPLAY` answers `resync`; a failed read closes 1011.
+- Replay, `resync` and gap-read frames are paced: the producer waits for the
+  writer, so a resume of up to `MAX_REPLAY` rows fits any `SEND_QUEUE_SIZE`.
+  Live frames, signals and pings are not paced, so a reader that falls behind
+  still closes 4413; a paced wait with no progress for `HEARTBEAT_TIMEOUT_S`
+  closes 4413 as well. Any close ends the wait, and the writer sends nothing
+  after a close frame. A `revoke` is a group event, so it is handled after an
+  in-flight `hello` finishes; it is still the last frame.
+
+**Precondition (the module's).** A row is visible to `get_replay_rows` before
+any higher `seq` is fanned out: `seq` allocation is serialized with the
+commit, as chat's row lock on `Conversation.last_seq` held to the commit
+does. Otherwise: writer A allocates 2, writer B allocates 3 and commits and
+fans out first; this socket reads `(1, 3)` from the journal, finds nothing,
+moves its cursor to 3, and row 2 (committed a moment later) is dropped as
+already covered: lost to this subscription until the client reconnects.
+
+**Limit.** A lost fan-out of the newest row is recovered only by the next
+frame on the stream or by a reconnect; there is no periodic catch-up.
 
 A client that never sends `hello` therefore receives signals but no journal
-frame. The hooks must answer the gap read on the live path too, and a row
-must be in the journal before its fan-out (store-first, below). Pinned by
-`tests/test_replay_ordering.py` on the in-memory and the Redis layer.
+frame. Pinned by `tests/test_replay_ordering.py` on the in-memory and the
+Redis layer.
 
 **Store-first is the module's job**, not something the base class can enforce:
 write the row, then `deliver_frame(...)` on commit. Then a dropped socket costs

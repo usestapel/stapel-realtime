@@ -6,9 +6,10 @@ schedules delivery on commit through the transport this library registers.
 ``/emit-rollback`` does the same and then raises, which is the whole point of
 the on_commit hook: the signal must not describe a row that never landed.
 
-Note what is NOT imported here: nothing from ``stapel_realtime``. A module
-that only emits depends on the core and nothing else — that is the split the
-whole design rests on.
+The emit endpoints import nothing from ``stapel_realtime``: a module that
+only emits depends on the core and nothing else, which is the split the whole
+design rests on. ``/append`` is the exception by nature: a journal module
+fans out with ``deliver_frame``.
 """
 import json
 import time
@@ -58,3 +59,33 @@ def emit_rollback(request):
     except _Rollback:
         pass
     return JsonResponse({"rolled_back": True})
+
+
+@csrf_exempt
+def append(request):
+    """Store first, fan out on commit: what a journal module does.
+
+    SQLite takes its write lock at the first write and holds it to the
+    commit, so ``seq`` allocation is serialized with the commit (the
+    precondition MODULE.md states). ``count`` rows go in one request, each
+    in its own transaction, each fanned out after its own commit.
+    """
+    from django.db.models import Max
+
+    from stapel_realtime.delivery import deliver_frame
+
+    from .models import Entry
+
+    body = json.loads(request.body or b"{}")
+    stream = body["stream"]
+    seqs = []
+    for _ in range(int(body.get("count", 1))):
+        with transaction.atomic():
+            Beat.objects.create(label="lock")  # take the write lock first
+            top = Entry.objects.filter(stream=stream).aggregate(top=Max("seq"))["top"] or 0
+            entry = Entry.objects.create(stream=stream, seq=top + 1, body=f"e{top + 1}")
+            transaction.on_commit(
+                lambda e=entry: deliver_frame(stream, {"body": e.body}, seq=e.seq)
+            )
+        seqs.append(entry.seq)
+    return JsonResponse({"seqs": seqs})

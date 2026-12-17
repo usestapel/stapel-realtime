@@ -15,7 +15,9 @@ the production transport — when ``REALTIME_TEST_REDIS`` names a server
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import random
 
 import pytest
 from asgiref.sync import sync_to_async
@@ -60,6 +62,15 @@ class GatedConsumer(ResumableStreamConsumer):
     server_seq_override: int | None = None
     #: Replay reads that succeed before every further one raises.
     reads_before_failure: int | None = None
+    #: One-shot: the next replay read sees rows up to this seq only, as a
+    #: read from a lagging replica would.
+    next_read_upto: int | None = None
+    #: Every accepted consumer, newest last.
+    instances: list = []
+
+    async def connect(self):
+        type(self).instances.append(self)
+        await super().connect()
 
     async def get_server_seq(self) -> int:
         if self.server_seq_override is not None:
@@ -72,7 +83,12 @@ class GatedConsumer(ResumableStreamConsumer):
             if budget <= 0:
                 raise RuntimeError("journal unavailable")
             type(self).reads_before_failure = budget - 1
-        snapshot = [row for row in JOURNAL if row.seq > after_seq][:limit]
+        snapshot = [row for row in JOURNAL if row.seq > after_seq]
+        upto = type(self).next_read_upto
+        if upto is not None:
+            type(self).next_read_upto = None
+            snapshot = [row for row in snapshot if row.seq <= upto]
+        snapshot = snapshot[:limit]
         hook = type(self).on_replay_read
         if hook is not None:
             type(self).on_replay_read = None
@@ -99,7 +115,11 @@ def layer(request, settings):
         settings.CHANNEL_LAYERS = {
             "default": {
                 "BACKEND": "channels_redis.core.RedisChannelLayer",
-                "CONFIG": {"hosts": [REDIS_URL], "prefix": "realtime-test"},
+                "CONFIG": {
+                    # Blocking reads, as realtime.E002 asks of every host.
+                    "hosts": [{"address": REDIS_URL, "socket_timeout": None}],
+                    "prefix": "realtime-test",
+                },
             }
         }
     yield request.param
@@ -112,12 +132,16 @@ def journal():
     GatedConsumer.on_replay_read = None
     GatedConsumer.server_seq_override = None
     GatedConsumer.reads_before_failure = None
+    GatedConsumer.next_read_upto = None
+    GatedConsumer.instances = []
     yield JOURNAL
     JOURNAL.clear()
     GatedConsumer.dispatched = None
     GatedConsumer.on_replay_read = None
     GatedConsumer.server_seq_override = None
     GatedConsumer.reads_before_failure = None
+    GatedConsumer.next_read_upto = None
+    GatedConsumer.instances = []
 
 
 def row(seq: int) -> JournalRow:
@@ -343,7 +367,9 @@ class TestWithoutHello:
         assert journal_seqs(frames) == [1]
         await socket.close()
 
-    async def test_a_full_holding_area_loses_nothing(self, user, layer, settings):
+    async def test_a_burst_before_hello_is_served_from_the_journal(
+        self, user, layer, settings
+    ):
         settings.STAPEL_REALTIME = {"HEARTBEAT_S": 3600, "MAX_REPLAY": 3}
         for n in (1, 2, 3):
             JOURNAL.append(row(n))
@@ -391,3 +417,286 @@ class TestGapReadLimits:
         await fan_out_only(3)
 
         assert await socket.wait_closed() == 1011
+
+
+# ── bursts against the send queue ────────────────────────────────────────
+
+#: The shipped defaults, named so a change to either is a visible decision.
+DEFAULT_QUEUE = {"HEARTBEAT_S": 3600, "SEND_QUEUE_SIZE": 100, "MAX_REPLAY": 500}
+
+
+class StalledWriter(GatedConsumer):
+    """The wire stops taking frames while ``stall`` is clear."""
+
+    stall: asyncio.Event | None = None
+
+    async def send_json(self, content, close=False):
+        if type(self).stall is not None:
+            await type(self).stall.wait()
+        await super().send_json(content, close=close)
+
+
+async def receive_until_close(socket, timeout: float = 10):
+    """Every frame, then the close code."""
+    frames = []
+    while True:
+        out = await socket.communicator.receive_output(timeout=timeout)
+        if out["type"] == "websocket.close":
+            return frames, out.get("code")
+        frames.append(wire.parse_frame(json.loads(out["text"])))
+
+
+class TestBurstsAgainstTheSendQueue:
+    @pytest.mark.parametrize("rows", [150, 500])
+    async def test_a_resume_larger_than_the_send_queue_arrives_whole(
+        self, user, layer, settings, rows
+    ):
+        settings.STAPEL_REALTIME = DEFAULT_QUEUE
+        for n in range(1, rows + 1):
+            JOURNAL.append(row(n))
+        socket = await open_stream(GatedConsumer, user=user, url_kwargs=CONV_KWARGS)
+        await socket.send(wire.HELLO, {"last_seq": 0})
+        frames = await frames_until(socket, wire.REPLAY_DONE)
+        assert_welcome_first(frames)
+        assert journal_seqs(frames) == list(range(1, rows + 1))
+        await socket.close()
+
+    async def test_a_gap_read_larger_than_the_send_queue_arrives_whole(
+        self, user, layer, settings
+    ):
+        settings.STAPEL_REALTIME = DEFAULT_QUEUE
+        JOURNAL.append(row(1))
+        socket = await open_stream(GatedConsumer, user=user, url_kwargs=CONV_KWARGS)
+        await socket.hello(last_seq=1)
+        await socket.expect(wire.REPLAY_DONE)
+
+        JOURNAL.extend(row(n) for n in range(2, 152))
+        await fan_out_only(152)
+        frames = []
+        while not frames or frames[-1].seq != 152:
+            frames.append(await socket.receive(timeout=5))
+        assert journal_seqs(frames) == list(range(2, 153))
+        await socket.close()
+
+    async def test_a_reader_that_takes_nothing_is_closed_4413(self, user, layer, settings):
+        """The paced replay waits for the writer, but not for ever: one frame
+        not taken within HEARTBEAT_TIMEOUT_S is the slow reader of 4413."""
+        settings.STAPEL_REALTIME = {**DEFAULT_QUEUE, "HEARTBEAT_TIMEOUT_S": 1}
+        for n in range(1, 151):
+            JOURNAL.append(row(n))
+        StalledWriter.stall = asyncio.Event()
+        try:
+            socket = await open_stream(StalledWriter, user=user, url_kwargs=CONV_KWARGS)
+            await socket.send(wire.HELLO, {"last_seq": 0})
+            frames, code = await receive_until_close(socket)
+        finally:
+            StalledWriter.stall.set()
+            StalledWriter.stall = None
+        assert code == 4413
+        assert frames == []
+        assert GatedConsumer.instances[-1]._closing
+
+    async def test_a_close_during_a_paced_send_stops_the_replay(
+        self, user, layer, settings
+    ):
+        """A concurrent close (heartbeat, token expiry, re-authorization)
+        ends the wait at once, and nothing reaches the wire after it."""
+        settings.STAPEL_REALTIME = DEFAULT_QUEUE
+        for n in range(1, 151):
+            JOURNAL.append(row(n))
+        StalledWriter.stall = asyncio.Event()
+        try:
+            socket = await open_stream(StalledWriter, user=user, url_kwargs=CONV_KWARGS)
+            consumer = GatedConsumer.instances[-1]
+            await socket.send(wire.HELLO, {"last_seq": 0})
+            while consumer._outbox.qsize() < 100:
+                await asyncio.sleep(0)
+            await consumer.close(code=4408)
+            StalledWriter.stall.set()
+            frames, code = await receive_until_close(socket)
+        finally:
+            StalledWriter.stall = None
+        assert code == 4408
+        assert frames == []
+
+
+class TestCursorAheadOfTheJournal:
+    async def test_hello_ahead_of_the_server_answers_resync(self, user, layer):
+        """A truncated or restored journal, or another stream's cursor."""
+        for n in (1, 2, 3):
+            JOURNAL.append(row(n))
+        socket = await open_stream(GatedConsumer, user=user, url_kwargs=CONV_KWARGS)
+        await socket.send(wire.HELLO, {"last_seq": 10})
+        welcome = await socket.receive()
+        resync = await socket.receive()
+        assert welcome.type == wire.WELCOME
+        assert resync.type == wire.RESYNC
+        assert resync.payload == {"gap": -7, "window": 500, "server_seq": 3}
+
+        for n in range(4, 12):
+            await publish(n)
+            await dispatched("frame", n)
+        assert journal_seqs(await socket.drain()) == list(range(4, 12))
+        await socket.close()
+
+
+class TestFramesBeforeHello:
+    async def test_a_replay_read_that_missed_a_frame_is_followed_by_a_journal_read(
+        self, user, layer
+    ):
+        """Store-first puts every pre-hello frame at or below server_seq; a
+        read that does not see it yet (a lagging replica) must not lose it."""
+        JOURNAL.append(row(1))
+        socket = await open_stream(GatedConsumer, user=user, url_kwargs=CONV_KWARGS)
+        await publish(2)
+        await dispatched("frame", 2)
+        GatedConsumer.server_seq_override = 1
+        GatedConsumer.next_read_upto = 1
+
+        await socket.send(wire.HELLO, {"last_seq": 0})
+        frames = await frames_until(socket, wire.REPLAY_DONE)
+        frames += await socket.drain()
+        assert_welcome_first(frames)
+        assert journal_seqs(frames) == [1, 2]
+        await socket.close()
+
+
+# ── interleavings from review ────────────────────────────────────────────
+
+
+async def collect(socket, timeout=0.5):
+    out = []
+    while True:
+        more = await socket.drain(timeout=timeout)
+        if not more:
+            return out
+        out += more
+
+
+def assert_gapless(frames, expected):
+    seqs = journal_seqs(frames)
+    assert seqs == sorted(seqs), seqs
+    assert len(seqs) == len(set(seqs)), seqs
+    assert set(seqs) == set(expected), (sorted(set(expected) - set(seqs)), seqs)
+
+
+class TestInterleavings:
+    @pytest.mark.parametrize("seed", range(4))
+    async def test_shuffled_writers_around_subscribe_and_replay(self, user, layer, seed):
+        """Fan-outs shuffled and split: before hello, inside the replay read,
+        after replay_done. Stored first, as the precondition requires."""
+        rnd = random.Random(seed)
+        for n in range(1, 16):
+            JOURNAL.append(row(n))
+        order = list(range(6, 31))
+        rnd.shuffle(order)
+        before = [s for s in order if s <= 15][:5]
+        rest = [s for s in order if s not in before]
+
+        async def during():
+            for s in range(16, 22):
+                JOURNAL.append(row(s))
+            await asyncio.gather(*(fan_out_only(s) for s in rest if s <= 21))
+
+        GatedConsumer.on_replay_read = during
+        socket = await open_stream(GatedConsumer, user=user, url_kwargs=CONV_KWARGS)
+        await asyncio.gather(*(fan_out_only(s) for s in before))
+        await socket.send(wire.HELLO, {"last_seq": 0})
+        frames = await frames_until(socket, wire.REPLAY_DONE)
+        assert_welcome_first(frames)
+        for s in range(22, 31):
+            JOURNAL.append(row(s))
+        await asyncio.gather(*(fan_out_only(s) for s in rest if s > 21))
+        frames += await collect(socket)
+        assert_gapless(frames, range(1, 31))
+        await socket.close()
+
+    async def test_a_re_hello_while_a_replay_runs(self, user, layer):
+        for n in range(1, 6):
+            JOURNAL.append(row(n))
+        socket = await open_stream(GatedConsumer, user=user, url_kwargs=CONV_KWARGS)
+
+        async def during():
+            await publish(6)
+
+        GatedConsumer.on_replay_read = during
+        await socket.send(wire.HELLO, {"last_seq": 0})
+        await socket.send(wire.HELLO, {"last_seq": 2})
+        frames = await frames_until(socket, wire.REPLAY_DONE)
+        await publish(7)
+        frames += await collect(socket)
+        welcomes = [i for i, f in enumerate(frames) if f.type == wire.WELCOME]
+        assert len(welcomes) == 2 and welcomes[0] == 0
+        first, second = frames[: welcomes[1]], frames[welcomes[1]:]
+        # Live 6 may go out between the two hellos; the second one replays
+        # from the cursor the client named, whatever was sent before.
+        assert journal_seqs(first) in ([1, 2, 3, 4, 5], [1, 2, 3, 4, 5, 6])
+        assert journal_seqs(second) == [3, 4, 5, 6, 7]
+        await socket.close()
+
+    async def test_a_close_during_a_gap_read_sends_nothing_more(self, user, layer):
+        JOURNAL.append(row(1))
+        socket = await open_stream(GatedConsumer, user=user, url_kwargs=CONV_KWARGS)
+        await socket.hello(last_seq=1)
+        await socket.expect(wire.REPLAY_DONE)
+        consumer = GatedConsumer.instances[-1]
+
+        async def closing():
+            consumer._closing = True  # what the re-authorization task does
+
+        JOURNAL.extend([row(2), row(3)])
+        GatedConsumer.on_replay_read = closing
+        await fan_out_only(3)
+        await dispatched("frame", 3)
+        assert await socket.receive_nothing()
+
+    async def test_a_revoke_queued_behind_a_gap_read_is_the_last_frame(
+        self, user, layer
+    ):
+        JOURNAL.append(row(1))
+        socket = await open_stream(GatedConsumer, user=user, url_kwargs=CONV_KWARGS)
+        await socket.hello(last_seq=1)
+        await socket.expect(wire.REPLAY_DONE)
+
+        async def revoke_now():
+            await sync_to_async(delivery.revoke)(STREAM, user.pk)
+            JOURNAL.append(row(4))
+            await fan_out_only(4)
+
+        JOURNAL.extend([row(2), row(3)])
+        GatedConsumer.on_replay_read = revoke_now
+        await fan_out_only(3)
+        frames = await frames_until(socket, wire.KICK)
+        assert [(f.type, f.seq) for f in frames] == [
+            (wire.LIVE, 2),
+            (wire.LIVE, 3),
+            (wire.KICK, None),
+        ]
+        assert await socket.wait_closed() == CLOSE_REVOKED
+
+    async def test_two_sockets_of_one_user_each_get_everything(self, user, layer):
+        a = await open_stream(GatedConsumer, user=user, url_kwargs=CONV_KWARGS)
+        b = await open_stream(GatedConsumer, user=user, url_kwargs=CONV_KWARGS)
+        await publish(1)
+        await a.send(wire.HELLO, {"last_seq": 0})
+        await publish(2)
+        await b.send(wire.HELLO, {"last_seq": 0})
+        await asyncio.gather(*(publish(n) for n in range(3, 10)))
+        fa, fb = await collect(a), await collect(b)
+        assert_gapless(fa, range(1, 10))
+        assert_gapless(fb, range(1, 10))
+        await a.close()
+        await b.close()
+
+    async def test_a_lost_tail_frame_waits_for_the_next_frame(self, user, layer):
+        """The stated limit: no periodic catch-up. A stored row whose fan-out
+        is lost arrives with the next frame (or a reconnect), not by itself."""
+        JOURNAL.append(row(1))
+        socket = await open_stream(GatedConsumer, user=user, url_kwargs=CONV_KWARGS)
+        await socket.hello(last_seq=1)
+        await socket.expect(wire.REPLAY_DONE)
+        JOURNAL.append(row(2))
+        assert await socket.receive_nothing(timeout=0.5)
+        await publish(3)
+        assert journal_seqs(await collect(socket)) == [2, 3]
+        await socket.close()
