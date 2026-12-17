@@ -25,7 +25,9 @@ everything the frame touches after that call lives here:
   forwarded **verbatim**.
 - `EphemeralStreamConsumer` — at-most-once fan-out to whoever is watching.
 - `ResumableStreamConsumer` — `hello{last_seq}` → `welcome` → replay → live,
-  `seq`-deduplicated, with a bounded window and a `resync` verdict beyond it.
+  `seq`-deduplicated and gapless per subscription (invariant under
+  "Consumer base classes"), with a bounded window and a `resync` verdict
+  beyond it.
 - Wire envelope v1, published as `schemas/wire/envelope.v1.json`.
 - Stream-key parsing and the group names keys map to. The key *canon* is the
   core's (`comm.stream_key`) and is re-exported, never re-implemented — a
@@ -126,6 +128,27 @@ apply its per-object checks on the refetch.
 
 Declarative stream keys: set `module`, `scope_type`, `stream_key_kwarg` (and
 optionally `topic`), or override `async get_stream_key()`.
+
+**Delivery invariant (resumable), per subscription.** `welcome` precedes every
+journal frame. Every row `get_replay_rows` returns in `(last_seq, server_seq]`
+is sent before `replay_done`, exactly once. After it, journal frames go out
+once each, in ascending `seq`. Nothing follows a `kick`. How the class keeps
+it:
+
+- The socket joins the group at accept, so live frames can arrive before the
+  `hello` is handled. They are held, not sent, and go through the live path
+  after the replay (dedup below).
+- The cursor is what the client named in `hello` (also on a re-hello), raised
+  to `server_seq` once the replay or the `resync` is out. It never moves on a
+  frame the client did not get.
+- A live frame with `seq > cursor + 1` first reads `(cursor, seq)` from
+  `get_replay_rows` and sends those rows as `live`. A journal that skips
+  numbers (chat's `rev_seq`) pays one read per skipped range; a range wider
+  than `MAX_REPLAY` answers `resync`; a failed read closes 1011.
+
+The hooks must therefore answer the gap read on the live path too, and a row
+must be in the journal before its fan-out (store-first, below). Pinned by
+`tests/test_replay_ordering.py` on the in-memory and the Redis layer.
 
 **Store-first is the module's job**, not something the base class can enforce:
 write the row, then `deliver_frame(...)` on commit. Then a dropped socket costs

@@ -6,6 +6,33 @@ Pre-1.0 semver: **minor = breaking**, patch = compatible.
 
 ## [Unreleased]
 
+### Fixed — a resumable socket no longer loses a row published while it subscribes
+
+A socket joins its stream's group when it is accepted, before the client's
+`hello` is handled. A journal frame fanned out in that window was sent live
+ahead of `welcome`, and its `seq` became the dedup cursor, so the replay
+skipped every older row the client did not have: a room that received two
+rows while a client connected showed only the newer one until a page reload.
+`ResumableStreamConsumer` now guarantees, per subscription:
+
+- `welcome` precedes every journal frame. Live frames that arrive before the
+  `hello` is handled are held and sent after `replay_done`, deduplicated.
+- Every row the journal holds in `(last_seq, server_seq]` is sent before
+  `replay_done`, exactly once.
+- After `replay_done`, frames go out once and in ascending `seq`. A live frame
+  that skips ahead first reads the skipped range from the journal
+  (`get_replay_rows`), so a fan-out that overtook an older one, or an older
+  one lost on the bus, no longer leaves a silent gap. A range wider than
+  `MAX_REPLAY` answers `resync`; a failed read closes 1011 so the client
+  resumes from its own cursor.
+- A repeated `hello` on an open socket replays from the `last_seq` it names,
+  even when that is below what the socket already sent.
+- A `revoke` still wins: nothing follows the `kick`, held frames included.
+
+Modules need no change. Hosts with journals that skip numbers (chat's
+`rev_seq` after an edit) pay one journal read per skipped range on the live
+path.
+
 ### Fixed — an `exp` that can never pass no longer admits a socket for good
 
 - Only a finite number is an `exp`. NaN and infinity compared as "not yet"

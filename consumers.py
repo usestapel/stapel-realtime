@@ -578,7 +578,28 @@ class ResumableStreamConsumer(BaseStreamConsumer):
     :func:`~stapel_realtime.delivery.deliver_frame` on commit. Then a dropped
     socket costs nothing, because the journal, not the transport, is the
     durable thing.
+
+    Delivery invariant, per subscription: ``welcome`` precedes every journal
+    frame; every row the journal holds in ``(last_seq, server_seq]`` is sent
+    before ``replay_done``; after it, journal frames go out exactly once and
+    in ascending ``seq``. The cursor (``_max_seq_sent``) only ever names a
+    point up to which the journal has been read for this client, so it is
+    safe to drop anything at or below it:
+
+    * a live frame dispatched before ``hello`` (the socket joins its group at
+      accept) is held, not sent, and goes through the live path after the
+      replay;
+    * a live frame that skips past ``cursor + 1`` first reads the skipped
+      range from the journal, so a fan-out that overtook an older one, or
+      the older one lost on the bus, never becomes a silent gap. A range the
+      journal has no rows for (numbers it never used, rows this subscriber
+      may not see) costs one read and is then passed.
     """
+
+    async def connect(self):
+        self._subscribed = False
+        self._held_live: dict[int, dict[str, Any]] = {}
+        await super().connect()
 
     async def get_server_seq(self) -> int:
         raise NotImplementedError(
@@ -597,12 +618,16 @@ class ResumableStreamConsumer(BaseStreamConsumer):
         except (TypeError, ValueError):
             await self._error(wire.ERROR_BAD_ENVELOPE, "'last_seq' must be an integer")
             return
+        if self._closing:
+            return
 
         server_seq = int(await self.get_server_seq())
+        if self._closing:
+            return
+        # The client's word is the cursor, also on a re-hello: what this
+        # socket sent earlier is not what the client says it holds.
+        self._max_seq_sent = last_seq
         await self.send_frame(wire.WELCOME, {"server_seq": server_seq})
-        # Advance the dedup cursor to what the client already holds, so a live
-        # frame arriving mid-replay at or below last_seq is not re-sent.
-        self._max_seq_sent = max(self._max_seq_sent, last_seq)
 
         limit = int(realtime_settings.MAX_REPLAY)
         if server_seq - last_seq > limit:
@@ -617,11 +642,81 @@ class ResumableStreamConsumer(BaseStreamConsumer):
                     "server_seq": server_seq,
                 },
             )
-            return
+        else:
+            rows = await self.get_replay_rows(last_seq, limit)
+            if self._closing:
+                return
+            for row in rows:
+                await self.send_frame(wire.REPLAY, row.payload, seq=row.seq)
+            await self.send_frame(wire.REPLAY_DONE, {"up_to_seq": server_seq})
+        # Everything up to server_seq is now with the client: replayed, or
+        # handed to REST by the resync. Rows <= server_seq the replay did not
+        # return do not exist for this subscriber.
+        self._max_seq_sent = max(self._max_seq_sent, server_seq)
+        self._subscribed = True
 
-        for row in await self.get_replay_rows(last_seq, limit):
-            await self.send_frame(wire.REPLAY, row.payload, seq=row.seq)
-        await self.send_frame(wire.REPLAY_DONE, {"up_to_seq": server_seq})
+        held, self._held_live = self._held_live, {}
+        for seq in sorted(held):
+            await self._send_live(seq, held[seq])
+
+    async def realtime_frame(self, event):
+        """``realtime.frame`` — held until the replay, then gap-checked."""
+        seq = event.get("seq")
+        payload = event.get("payload") or {}
+        if seq is None:
+            await super().realtime_frame(event)
+            return
+        seq = int(seq)
+        if not self._subscribed:
+            # Before the hello there is no cursor to measure against, and a
+            # frame sent now would precede the welcome. The journal holds the
+            # row too, so a full holding area may drop: the gap read finds it.
+            if len(self._held_live) < int(realtime_settings.MAX_REPLAY):
+                self._held_live[seq] = payload
+            return
+        await self._send_live(seq, payload)
+
+    async def _send_live(self, seq: int, payload: dict[str, Any]) -> None:
+        if self._closing or seq <= self._max_seq_sent:
+            return
+        cursor = self._max_seq_sent
+        if seq > cursor + 1 and not await self._fill_gap(cursor, seq):
+            return
+        await self.send_frame(wire.LIVE, payload, seq=seq)
+
+    async def _fill_gap(self, cursor: int, seq: int) -> bool:
+        """Send the journal rows in ``(cursor, seq)`` before frame ``seq``.
+
+        False when the socket must not carry on: it is closing, or the journal
+        could not be read (closed 1011, so the client resumes from its own
+        cursor instead of skipping the gap).
+        """
+        limit = int(realtime_settings.MAX_REPLAY)
+        missing = seq - cursor - 1
+        if missing > limit:
+            await self.send_frame(
+                wire.RESYNC, {"gap": missing, "window": limit, "server_seq": seq - 1}
+            )
+            self._max_seq_sent = seq - 1
+            return True
+        try:
+            rows = await self.get_replay_rows(cursor, missing)
+        except Exception:
+            logger.warning(
+                "realtime: gap read failed on %s; closing 1011",
+                self.stream_key,
+                exc_info=True,
+            )
+            self._closing = True
+            await self.close(code=1011)
+            return False
+        if self._closing:
+            return False
+        for row in rows:
+            if row.seq < seq:
+                await self.send_frame(wire.LIVE, row.payload, seq=row.seq)
+        self._max_seq_sent = max(self._max_seq_sent, seq - 1)
+        return True
 
 
 __all__ = [

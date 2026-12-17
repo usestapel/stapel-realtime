@@ -8,6 +8,20 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # The production channel layer. tests/test_replay_ordering.py runs every
+    # interleaving on it as well as on the in-memory layer.
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
+    env:
+      REALTIME_TEST_REDIS: redis://127.0.0.1:6379/0
     strategy:
       fail-fast: false
       matrix:
@@ -48,6 +62,11 @@ jobs:
             --junitxml=junit.xml \
             -o junit_family=legacy \
             -v
+
+      - name: The Redis layer was exercised
+        # Exit 5 (nothing collected) if REALTIME_TEST_REDIS stopped reaching
+        # the tests: the in-memory run alone cannot see a transport ordering.
+        run: pytest tests/test_replay_ordering.py -k redis -q
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
