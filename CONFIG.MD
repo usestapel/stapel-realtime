@@ -27,8 +27,8 @@ canon a package's keys are unprefixed inside its own namespace, so they are
 
 | Key | Source | Purpose | Required | Default |
 |-----|--------|---------|----------|---------|
-| HEARTBEAT_S | env | seconds between server `ping` frames; each tick also re-checks the JWT `exp` and closes 4401 if it has passed. 0 disables both (realtime.W003); an inbound frame meets the `exp` check regardless. | no | 25 |
-| HEARTBEAT_TIMEOUT_S | env | seconds to wait for the client's `pong` before closing 4408 (restarted while a handler holds the dispatcher); also the slow-reader limit: frames waiting and none taken for this long closes 4413. | no | 10 |
+| HEARTBEAT_S | env | seconds from one server `ping` to the next, advertised to the client in `welcome` as `heartbeat_s`; each tick also re-checks the JWT `exp` and closes 4401 if it has passed. 0 disables both (realtime.W003); an inbound frame meets the `exp` check regardless. Keep it below 30 while clients that ignore `heartbeat_s` are in the field (realtime.W008). | no | 25 |
+| HEARTBEAT_TIMEOUT_S | env | seconds to wait for the client's `pong` before closing 4408 (restarted while a handler holds the dispatcher; at least 1), advertised in `welcome` as `heartbeat_timeout_s`; also the slow-reader limit: frames waiting and none taken for this long closes 4413. | no | 10 |
 | MAX_REPLAY | env | widest resume gap replayed inline on a resumable stream, and the `limit` passed to the module's `get_replay_rows` hook; a wider gap answers a `resync` frame (not an `error`) and the socket stays open. | no | 500 |
 | SEND_QUEUE_SIZE | env | outbound frames buffered per socket. Protocol frames wait for room; a signal that finds it full is dropped. | no | 100 |
 | AUTHORIZE_CACHE_S | env | seconds an `authorize()` verdict is reused for the same (user, stream) within one socket, and the interval at which an open socket is re-asked uncached — the ceiling on how long a withdrawn right keeps a live stream on paths that do not call `revoke()`. | no | 30 |
@@ -58,3 +58,5 @@ teaches everyone that the registry is optional.
 | REALTIME_E2E_DIR | env | scratch directory the driver wipes and recreates each run. | no | /tmp/stapel-realtime-e2e |
 | REALTIME_E2E_DB | env | sqlite path both worker processes share. | no | /tmp/stapel-realtime-e2e/db.sqlite3 |
 | REALTIME_E2E_REDIS | env | redis URL for the channel layer both workers fan out through. | no | redis://127.0.0.1:6399/0 |
+| REALTIME_E2E_HEARTBEAT_S | env | the e2e host's `HEARTBEAT_S`; the driver scales it down for its idle-socket phase. | no | 25 |
+| REALTIME_E2E_HEARTBEAT_TIMEOUT_S | env | the e2e host's `HEARTBEAT_TIMEOUT_S`, scaled with it. | no | 10 |

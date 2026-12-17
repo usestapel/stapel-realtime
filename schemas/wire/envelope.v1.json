@@ -52,11 +52,13 @@
       "properties": {"last_seq": {"type": "integer", "minimum": 0}}
     },
     "welcome": {
-      "description": "Subscription accepted. server_seq is the highest sequence the module has persisted for this stream (absent on an ephemeral stream, which has no journal).",
+      "description": "Subscription accepted. server_seq is the highest sequence the module has persisted for this stream (absent on an ephemeral stream, which has no journal). heartbeat_s and heartbeat_timeout_s are the liveness terms this socket is held to (stapel-realtime >= 0.3.1; absent from older servers): the server sends a ping every heartbeat_s seconds, from ping to ping, and closes 4408 when one is not answered within heartbeat_timeout_s. A client counts any frame as proof of life and should give up only after a silence longer than heartbeat_s * 1.5 + heartbeat_timeout_s; heartbeat_s 0 means the server sends no pings, so silence proves nothing.",
       "type": "object",
       "properties": {
         "server_seq": {"type": "integer", "minimum": 0},
-        "ephemeral": {"type": "boolean"}
+        "ephemeral": {"type": "boolean"},
+        "heartbeat_s": {"type": "number", "minimum": 0},
+        "heartbeat_timeout_s": {"type": "number", "exclusiveMinimum": 0}
       }
     },
     "replay_done": {

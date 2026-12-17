@@ -23,6 +23,15 @@ _WORKER_ENV_VARS = ("WEB_CONCURRENCY", "UVICORN_WORKERS", "GUNICORN_WORKERS")
 
 _IN_MEMORY = "channels.layers.InMemoryChannelLayer"
 
+#: Silence after which a client that has not read ``welcome``'s heartbeat
+#: terms (or predates them) drops its socket: the shipped web and KMP
+#: clients' compiled-in 25 s + 10 s.
+CLIENT_DEFAULT_WINDOW_S = 35.0
+
+#: Room the ping period must leave inside that window for delivery latency
+#: and scheduling.
+CLIENT_WINDOW_MARGIN_S = 5.0
+
 
 def _worker_count() -> int:
     for name in _WORKER_ENV_VARS:
@@ -232,6 +241,36 @@ def check_heartbeat(app_configs, **kwargs):
     ]
 
 
+def check_client_liveness_window(app_configs, **kwargs):
+    """W008 — a ping period a client's default silence window cannot cover.
+
+    A client counts any frame as proof of life, and on an idle socket the
+    ping is the only frame. ``welcome`` advertises ``heartbeat_s`` so a
+    client can size its window from it; one that does not (an older build,
+    or a socket that never got as far as ``welcome``) uses
+    :data:`CLIENT_DEFAULT_WINDOW_S` and reconnects every period once the
+    period plus :data:`CLIENT_WINDOW_MARGIN_S` reaches it.
+    """
+    heartbeat = float(realtime_settings.HEARTBEAT_S or 0)
+    if heartbeat <= 0:
+        return []  # no pings at all is realtime.W003's verdict
+    if heartbeat + CLIENT_WINDOW_MARGIN_S < CLIENT_DEFAULT_WINDOW_S:
+        return []
+    return [
+        CheckWarning(
+            f"STAPEL_REALTIME['HEARTBEAT_S'] ({heartbeat:g}s) plus a "
+            f"{CLIENT_WINDOW_MARGIN_S:g}s margin is not below the "
+            f"{CLIENT_DEFAULT_WINDOW_S:g}s silence window a client uses before "
+            "it reads welcome's heartbeat_s: such a client drops an idle "
+            "socket and reconnects every period.",
+            hint=f"Keep HEARTBEAT_S below "
+            f"{CLIENT_DEFAULT_WINDOW_S - CLIENT_WINDOW_MARGIN_S:g}s (default 25s), "
+            "or ship only clients that size their window from welcome.",
+            id="realtime.W008",
+        )
+    ]
+
+
 def check_route_prefix(app_configs, **kwargs):
     """W004 — a socket route outside the ``/ws/<mod>/…`` edge convention.
 
@@ -399,6 +438,7 @@ ALL_CHECKS = (
     check_bare_url_prefix,
     check_presence_cache,
     check_presence_ttl,
+    check_client_liveness_window,
 )
 
 
@@ -412,9 +452,12 @@ def register_checks() -> None:
 
 __all__ = [
     "ALL_CHECKS",
+    "CLIENT_DEFAULT_WINDOW_S",
+    "CLIENT_WINDOW_MARGIN_S",
     "check_allowed_origins",
     "check_bare_url_prefix",
     "check_channel_layer",
+    "check_client_liveness_window",
     "check_heartbeat",
     "check_layer_socket_timeout",
     "check_presence_cache",

@@ -4,6 +4,41 @@ All notable changes to stapel-realtime are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Pre-1.0 semver: **minor = breaking**, patch = compatible.
 
+## [Unreleased]
+
+### Fixed — an idle socket no longer reconnects every 35 seconds
+
+The heartbeat waited out the whole pong grace after every ping, answered or
+not, before it slept again, so pings went out `HEARTBEAT_S +
+HEARTBEAT_TIMEOUT_S` apart (35 s with the defaults, in every release since
+0.1.0). The web and KMP clients count any frame as proof of life and give up
+after exactly that much silence, so an idle socket was dropped just before
+each ping and reconnected: a `hello` and a replay every 35 s per open stream.
+Measured with
+a 0.4 s beat and the 1 s grace: ping to ping was 1.40 s on 0.3.0 and is 0.40 s
+now, on the in-memory and the Redis layer.
+
+- Pings go out every `HEARTBEAT_S`, from ping to ping. The pong deadline runs
+  on its own clock: a missing pong still closes 4408 `HEARTBEAT_TIMEOUT_S`
+  after the ping left the queue, the deadline still restarts while a handler
+  holds the dispatcher, one ping is pending at a time (a tick that finds the
+  previous one unanswered sends none), and a ping still waits for room in the
+  queue. A client that stops answering is now closed within `HEARTBEAT_S +
+  HEARTBEAT_TIMEOUT_S` of its last pong (it used to take up to twice that).
+
+### Added — `welcome` advertises the heartbeat terms
+
+- `welcome` carries `heartbeat_s` (the ping period, 0 when the server sends
+  no pings) and `heartbeat_timeout_s` (the pong grace, as enforced), on both
+  consumers. Additive: clients that do not know the fields ignore them. A
+  client can size its silence window from them (`heartbeat_s * 1.5 +
+  heartbeat_timeout_s`) instead of from a compiled-in default, so a
+  deployment that changes `HEARTBEAT_S` keeps its clients connected.
+  `BaseStreamConsumer.welcome_payload(**fields)` builds the payload for a
+  subclass that sends its own `welcome`.
+- `realtime.W008` warns when `HEARTBEAT_S` plus a 5 s margin reaches 35 s, the
+  window the shipped clients use until they read the advertised values.
+
 ## [0.3.0] — 2026-12-17
 
 ### Changed (breaking) — a resumable socket sends no journal frame before `hello`

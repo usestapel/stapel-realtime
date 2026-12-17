@@ -67,7 +67,9 @@ STAPEL_COMM = {
 }
 
 STAPEL_REALTIME = {
-    "HEARTBEAT_S": 30,
+    # The driver scales the beat down for its idle-socket phase.
+    "HEARTBEAT_S": float(os.environ.get("REALTIME_E2E_HEARTBEAT_S", "25")),
+    "HEARTBEAT_TIMEOUT_S": float(os.environ.get("REALTIME_E2E_HEARTBEAT_TIMEOUT_S", "10")),
     "ALLOWED_ORIGINS": ["http://127.0.0.1:8771", "http://127.0.0.1:8772"],
     "SEND_QUEUE_SIZE": 500,
 }

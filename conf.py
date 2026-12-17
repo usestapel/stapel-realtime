@@ -26,12 +26,15 @@ realtime_settings = AppSettings(
     "STAPEL_REALTIME",
     defaults={
         # ── liveness ─────────────────────────────────────────────────────
-        # Seconds between server-initiated ``ping`` frames. Each tick also
+        # Seconds from one server-initiated ``ping`` to the next, advertised
+        # to the client in ``welcome`` (``heartbeat_s``). Each tick also
         # re-checks the JWT's ``exp`` (spec §6.4): a socket that outlives its
         # token is a session with a revoked credential. 0 disables both — a
         # warning-level system check, never silently.
         "HEARTBEAT_S": 25,
-        # Seconds to wait for the client's ``pong`` before closing 4408.
+        # Seconds to wait for the client's ``pong`` before closing 4408, on
+        # a clock of its own (it never delays the next ping); advertised in
+        # ``welcome`` (``heartbeat_timeout_s``).
         "HEARTBEAT_TIMEOUT_S": 10,
         # ── resumable streams ────────────────────────────────────────────
         # Widest resume gap replayed inline. A wider gap answers a ``resync``

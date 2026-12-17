@@ -39,7 +39,7 @@ everything the frame touches after that call lives here:
   `realtime.is_live` and `realtime.live_batch` Functions. The substrate is the
   only place that knows which sockets are open, so the oracle lives here rather
   than in the module that happens to need it first.
-- Eight system checks.
+- Nine system checks.
 - `stapel_realtime.testing` — the Channels test client for module consumers.
 
 **Contract of a Signal** (do not design around anything stronger):
@@ -68,8 +68,8 @@ Full table with sources in [CONFIG.MD](CONFIG.MD).
 
 | Key | Default | What it customizes |
 |---|---|---|
-| `HEARTBEAT_S` | `25` | Seconds between server `ping` frames. **Also** the JWT-`exp` re-check interval — `0` disables both (`realtime.W003`). |
-| `HEARTBEAT_TIMEOUT_S` | `10` | Grace period for the client's `pong` before close 4408 (restarted while a handler holds the dispatcher), and the slow-reader limit: frames waiting and none taken for this long closes 4413. |
+| `HEARTBEAT_S` | `25` | Seconds from one server `ping` to the next, advertised in `welcome` as `heartbeat_s`. **Also** the JWT-`exp` re-check interval — `0` disables both (`realtime.W003`). Keep it below 30 s while clients that ignore `heartbeat_s` are in the field (`realtime.W008`). |
+| `HEARTBEAT_TIMEOUT_S` | `10` | Grace period for the client's `pong` before close 4408 (restarted while a handler holds the dispatcher; at least 1 s), advertised in `welcome` as `heartbeat_timeout_s`, and the slow-reader limit: frames waiting and none taken for this long closes 4413. |
 | `MAX_REPLAY` | `500` | Replay window, and the `limit` handed to `get_replay_rows`. A wider gap answers a `resync` frame. |
 | `SEND_QUEUE_SIZE` | `100` | Per-socket outbound buffer. Protocol frames wait for room; a signal that finds it full is dropped. |
 | `AUTHORIZE_CACHE_S` | `30` | How long a subscription verdict is reused within one socket. |
@@ -163,10 +163,7 @@ it:
     next, and the writer sends nothing after it.
   - **The one slow-reader rule**: frames are waiting and the writer has taken
     none for `HEARTBEAT_TIMEOUT_S` -> close 4413. Any close ends every wait.
-- Liveness: the pong deadline runs from the moment the `ping` left the queue,
-  and restarts once the dispatcher is free, because a pong is handled only
-  between two handlers (a long replay or a slow journal read holds it). A
-  dead reader meanwhile stops taking frames and is closed 4413.
+- Liveness: see "Heartbeat and the client's liveness window" below.
 - A `revoke` is a group event, handled after an in-flight `hello` finishes
   (at most the rest of a `MAX_REPLAY` replay on the wire; the periodic
   re-authorization, every `AUTHORIZE_CACHE_S`, does not wait for it). What
@@ -191,6 +188,37 @@ Redis layer.
 **Store-first is the module's job**, not something the base class can enforce:
 write the row, then `deliver_frame(...)` on commit. Then a dropped socket costs
 nothing, because the journal — not the transport — is the durable thing.
+
+### Heartbeat and the client's liveness window
+
+The server's half and the client's half of liveness are one contract:
+
+- **Cadence.** Every `HEARTBEAT_S` seconds, measured from tick to tick, the
+  socket re-checks the token's `exp`, renews the presence lease and sends a
+  `ping`, unless the previous one is still unanswered (one ping pending at a
+  time). The pong never moves the next tick: an idle socket carries one
+  frame per `HEARTBEAT_S`.
+- **Pong deadline**, on its own clock: `HEARTBEAT_TIMEOUT_S` (at least 1 s)
+  from the moment the `ping` left the queue, so a slow wire does not count
+  against the client; restarted once the dispatcher is free, because a pong
+  is handled only between two handlers (a long replay or a slow journal read
+  holds it). Missed: close 4408 — on an idle socket at most
+  `HEARTBEAT_S + HEARTBEAT_TIMEOUT_S` after the last pong. A dead reader with frames waiting is closed 4413 by
+  the stall watch instead.
+- **Advertised.** `welcome` carries `heartbeat_s` (the ping period; `0` =
+  no pings, so silence proves nothing) and `heartbeat_timeout_s` (the grace
+  as enforced), on both consumers (`welcome_payload(**fields)` builds it for
+  a subclass that sends its own `welcome`). Older servers omit both.
+- **Client side.** A client counts any frame as proof of life and drops the
+  socket after a silence longer than its window. **Invariant: the server's
+  ping period is below the client's window, with room for latency.** A
+  client sizes the window from the advertised values,
+  `heartbeat_s * 1.5 + heartbeat_timeout_s` (47.5 s with the defaults), and
+  falls back to its compiled-in 25 s + 10 s = 35 s before the first
+  `welcome` and against an older server. `realtime.W008` warns when
+  `HEARTBEAT_S` + 5 s reaches those 35 s. A client's own liveness drop should
+  close with a code and reason of its own (not 1000), so the server log can
+  tell it from a closed tab.
 
 ### Presence (`realtime.is_live`, `realtime.live_batch`)
 
@@ -284,6 +312,7 @@ the token and reconnect.
 | `realtime.W005` | warning | The default cache is locmem or dummy — presence is per-process, or stored nowhere |
 | `realtime.W006` | warning | `PRESENCE_TTL_S` is 0, or `HEARTBEAT_S` is not below it — the lease expires between two beats |
 | `realtime.W007` | warning | A bare `URL_PREFIX` Django setting is present and `STAPEL_REALTIME['URL_PREFIX']` is not — one-release pointer to the retired fallback |
+| `realtime.W008` | warning | `HEARTBEAT_S` + 5 s reaches 35 s, the silence window a client uses before it reads `welcome`'s `heartbeat_s` — such a client reconnects every period |
 
 ---
 
