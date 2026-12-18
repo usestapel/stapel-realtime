@@ -13,7 +13,14 @@ import os
 from django.core.checks import Error, Warning as CheckWarning
 
 from .asgi import normalize_origin, site_registry_origins
-from .conf import URL_PREFIX_DEFAULT, realtime_settings, url_prefix
+from .conf import (
+    HEARTBEAT_MAX_S,
+    URL_PREFIX_DEFAULT,
+    heartbeat_s,
+    realtime_settings,
+    url_prefix,
+    valid_seconds,
+)
 
 #: Sentinel distinct from any real setting value, including ``None``.
 _UNSET = object()
@@ -228,7 +235,7 @@ def check_allowed_origins(app_configs, **kwargs):
 
 def check_heartbeat(app_configs, **kwargs):
     """W003 — no heartbeat means no liveness *and* no token-expiry re-check."""
-    if float(realtime_settings.HEARTBEAT_S or 0) > 0:
+    if heartbeat_s() > 0:
         return []
     return [
         CheckWarning(
@@ -241,6 +248,32 @@ def check_heartbeat(app_configs, **kwargs):
     ]
 
 
+def check_heartbeat_values(app_configs, **kwargs):
+    """E004 — a heartbeat value that is not a finite number of seconds >= 0.
+
+    ``NaN``, ``inf``, a negative, a string (an environment value that did
+    not parse) or a ``bool`` is not a period. The server would otherwise
+    advertise it in ``welcome`` (``Infinity`` is not JSON) or sleep on it.
+    A socket served anyway runs on the default for that key; a value above
+    :data:`stapel_realtime.conf.HEARTBEAT_MAX_S` is clamped to it.
+    """
+    problems = []
+    for key in ("HEARTBEAT_S", "HEARTBEAT_TIMEOUT_S"):
+        value = getattr(realtime_settings, key)
+        if valid_seconds(value):
+            continue
+        problems.append(
+            Error(
+                f"STAPEL_REALTIME[{key!r}] is {value!r}: not a finite number "
+                "of seconds >= 0 (a bool is not a number).",
+                hint=f"Set a number between 0 and {HEARTBEAT_MAX_S:g}; larger "
+                "values are clamped to that.",
+                id="realtime.E004",
+            )
+        )
+    return problems
+
+
 def check_client_liveness_window(app_configs, **kwargs):
     """W008 — a ping period a client's default silence window cannot cover.
 
@@ -251,7 +284,7 @@ def check_client_liveness_window(app_configs, **kwargs):
     :data:`CLIENT_DEFAULT_WINDOW_S` and reconnects every period once the
     period plus :data:`CLIENT_WINDOW_MARGIN_S` reaches it.
     """
-    heartbeat = float(realtime_settings.HEARTBEAT_S or 0)
+    heartbeat = heartbeat_s()
     if heartbeat <= 0:
         return []  # no pings at all is realtime.W003's verdict
     if heartbeat + CLIENT_WINDOW_MARGIN_S < CLIENT_DEFAULT_WINDOW_S:
@@ -411,7 +444,7 @@ def check_presence_ttl(app_configs, **kwargs):
                 id="realtime.W006",
             )
         ]
-    heartbeat = float(realtime_settings.HEARTBEAT_S or 0)
+    heartbeat = heartbeat_s()
     if heartbeat <= 0:
         return []  # no beat at all is realtime.W003's verdict, not a second one
     if heartbeat >= ttl:
@@ -434,6 +467,7 @@ ALL_CHECKS = (
     check_layer_socket_timeout,
     check_allowed_origins,
     check_heartbeat,
+    check_heartbeat_values,
     check_route_prefix,
     check_bare_url_prefix,
     check_presence_cache,
@@ -459,6 +493,7 @@ __all__ = [
     "check_channel_layer",
     "check_client_liveness_window",
     "check_heartbeat",
+    "check_heartbeat_values",
     "check_layer_socket_timeout",
     "check_presence_cache",
     "check_presence_ttl",

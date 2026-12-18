@@ -179,8 +179,12 @@ class TestIdleCadence:
         gaps = seen.gaps(pings)
         assert len(pings) >= 4, f"{len(pings)} pings in four periods: {gaps}"
         assert pings[0] - accepted < BEAT + SLACK
+        # A late tick shortens the next gap on a fixed schedule, so a single
+        # gap has no lower bound; the schedule as a whole does.
+        average = (pings[-1] - pings[0]) / (len(pings) - 1)
+        assert abs(average - BEAT) < SLACK, f"average gap {average:.3f}s: {gaps}"
         for gap in gaps:
-            assert BEAT - SLACK / 2 < gap < BEAT + SLACK, (
+            assert gap < BEAT + SLACK, (
                 f"ping-to-ping {gap:.3f}s, HEARTBEAT_S is {BEAT}: {gaps}"
             )
 
@@ -202,6 +206,67 @@ class TestIdleCadence:
             f"longest silence {max(silences):.3f}s; a client window of "
             f"{BEAT + GRACE}s would have closed at it: {silences}"
         )
+
+
+class TestPresenceBesideThePing:
+    @pytest.mark.parametrize("failure", ["sleeps", "raises"])
+    async def test_a_slow_or_failing_presence_write_never_moves_a_ping(
+        self, failure, user, settings, monkeypatch
+    ):
+        from stapel_realtime import presence
+
+        def broken(*args, **kwargs):
+            if failure == "sleeps":
+                time.sleep(3 * BEAT)
+            raise RuntimeError("cache down")
+
+        monkeypatch.setattr(presence, "record_heartbeat", broken)
+        settings.STAPEL_REALTIME = SCALED
+        socket = await open_stream(IdleEphemeral, user=user, url_kwargs=KWARGS)
+        await socket.send(wire.HELLO, {"last_seq": 1})
+        seen = await watch(socket, 4 * BEAT + BEAT / 2)
+        await socket.close()
+
+        assert seen.close_code is None
+        pings = seen.pings
+        assert len(pings) >= 4, f"{len(pings)} pings: {seen.gaps(pings)}"
+        average = (pings[-1] - pings[0]) / (len(pings) - 1)
+        assert abs(average - BEAT) < SLACK, seen.gaps(pings)
+
+
+class TestFirstTickIsSpread:
+    async def test_the_first_ping_falls_in_the_second_half_of_the_period(
+        self, user, settings, monkeypatch
+    ):
+        from stapel_realtime import consumers
+
+        asked = []
+
+        def lowest(low, high):
+            asked.append((low, high))
+            return low
+
+        monkeypatch.setattr(consumers.random, "uniform", lowest)
+        settings.STAPEL_REALTIME = SCALED
+        socket = await open_stream(IdleEphemeral, user=user, url_kwargs=KWARGS)
+        accepted = time.monotonic()
+        await socket.send(wire.HELLO, {"last_seq": 1})
+        seen = await watch(socket, 3 * BEAT)
+        await socket.close()
+
+        assert asked == [(0.5, 1.0)]
+        pings = seen.pings
+        assert pings[0] - accepted < BEAT * 0.5 + SLACK / 2
+        assert abs(pings[1] - pings[0] - BEAT) < SLACK
+
+    async def test_the_dead_peer_bound_holds_from_connect(self, user, settings):
+        settings.STAPEL_REALTIME = SCALED
+        socket = await open_stream(IdleEphemeral, user=user, url_kwargs=KWARGS)
+        connected = time.monotonic()
+        await socket.send(wire.HELLO, {"last_seq": 1})
+        seen = await watch(socket, 3 * (BEAT + GRACE), answer=lambda n: None)
+        assert seen.close_code == 4408
+        assert seen.closed_at - connected < BEAT + GRACE + SLACK
 
 
 class TestPongDeadline:
@@ -294,6 +359,54 @@ class TestWelcomeAdvertisesTheHeartbeat:
         await socket.close()
         jsonschema.validate(raw, schema)
         jsonschema.validate(raw["payload"], {**schema["$defs"]["welcome"], "$defs": schema["$defs"]})
+
+
+class TestHeartbeatValues:
+    @pytest.mark.parametrize(
+        "value", [float("inf"), float("nan"), -1, True, "25", None, 10**9]
+    )
+    @pytest.mark.parametrize("key", ["HEARTBEAT_S", "HEARTBEAT_TIMEOUT_S"])
+    async def test_welcome_is_valid_json_whatever_the_setting(
+        self, key, value, user, settings
+    ):
+        settings.STAPEL_REALTIME = {"HEARTBEAT_S": 25, "HEARTBEAT_TIMEOUT_S": 10, key: value}
+        socket = await open_stream(IdleEphemeral, user=user, url_kwargs=KWARGS)
+        await socket.send(wire.HELLO, {})
+        raw = await socket.communicator.receive_from()
+        await socket.close()
+        assert "Infinity" not in raw and "NaN" not in raw
+        payload = json.loads(raw, parse_constant=lambda c: pytest.fail(c))["payload"]
+        for field in ("heartbeat_s", "heartbeat_timeout_s"):
+            number = payload[field]
+            assert type(number) in (int, float) and 0 <= number <= 3600
+
+    async def test_a_value_above_the_maximum_is_clamped(self, user, settings):
+        settings.STAPEL_REALTIME = {"HEARTBEAT_S": 10**9, "HEARTBEAT_TIMEOUT_S": 10**9}
+        socket = await open_stream(IdleEphemeral, user=user, url_kwargs=KWARGS)
+        welcome = await socket.hello()
+        await socket.close()
+        assert welcome.payload["heartbeat_s"] == 3600
+        assert welcome.payload["heartbeat_timeout_s"] == 3600
+
+
+class TestHeartbeatValuesCheck:
+    @pytest.mark.parametrize(
+        "value", [float("inf"), float("nan"), -0.5, True, False, "25", None, [1]]
+    )
+    @pytest.mark.parametrize("key", ["HEARTBEAT_S", "HEARTBEAT_TIMEOUT_S"])
+    def test_a_value_that_is_not_a_period_is_an_error(self, key, value, settings):
+        settings.STAPEL_REALTIME = {key: value}
+        problems = checks.check_heartbeat_values(None)
+        assert [p.id for p in problems] == ["realtime.E004"]
+        assert key in problems[0].msg
+
+    @pytest.mark.parametrize("value", [0, 0.05, 25, 25.5, 3600, 10**9])
+    def test_a_finite_number_is_fine(self, value, settings):
+        settings.STAPEL_REALTIME = {"HEARTBEAT_S": value, "HEARTBEAT_TIMEOUT_S": value}
+        assert checks.check_heartbeat_values(None) == []
+
+    def test_the_check_is_registered(self):
+        assert checks.check_heartbeat_values in checks.ALL_CHECKS
 
 
 class TestClientWindowCheck:

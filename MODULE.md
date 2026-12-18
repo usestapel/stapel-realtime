@@ -68,8 +68,8 @@ Full table with sources in [CONFIG.MD](CONFIG.MD).
 
 | Key | Default | What it customizes |
 |---|---|---|
-| `HEARTBEAT_S` | `25` | Seconds from one server `ping` to the next, advertised in `welcome` as `heartbeat_s`. **Also** the JWT-`exp` re-check interval — `0` disables both (`realtime.W003`). Keep it below 30 s while clients that ignore `heartbeat_s` are in the field (`realtime.W008`). |
-| `HEARTBEAT_TIMEOUT_S` | `10` | Grace period for the client's `pong` before close 4408 (restarted while a handler holds the dispatcher; at least 1 s), advertised in `welcome` as `heartbeat_timeout_s`, and the slow-reader limit: frames waiting and none taken for this long closes 4413. |
+| `HEARTBEAT_S` | `25` | Seconds from one server `ping` to the next, advertised in `welcome` as `heartbeat_s`. **Also** the JWT-`exp` re-check interval — `0` disables both (`realtime.W003`). Keep it below 30 s while clients that ignore `heartbeat_s` are in the field (`realtime.W008`). A finite number of seconds >= 0 (`realtime.E004`), clamped to 3600. |
+| `HEARTBEAT_TIMEOUT_S` | `10` | Grace period for the client's `pong` before close 4408 (restarted while a handler holds the dispatcher; at least 1 s), advertised in `welcome` as `heartbeat_timeout_s`, and the slow-reader limit: frames waiting and none taken for this long closes 4413. A finite number of seconds >= 0 (`realtime.E004`), clamped to 3600. |
 | `MAX_REPLAY` | `500` | Replay window, and the `limit` handed to `get_replay_rows`. A wider gap answers a `resync` frame. |
 | `SEND_QUEUE_SIZE` | `100` | Per-socket outbound buffer. Protocol frames wait for room; a signal that finds it full is dropped. |
 | `AUTHORIZE_CACHE_S` | `30` | How long a subscription verdict is reused within one socket. |
@@ -197,7 +197,14 @@ The server's half and the client's half of liveness are one contract:
   socket re-checks the token's `exp`, renews the presence lease and sends a
   `ping`, unless the previous one is still unanswered (one ping pending at a
   time). The pong never moves the next tick: an idle socket carries one
-  frame per `HEARTBEAT_S`.
+  frame per `HEARTBEAT_S`. The first tick falls at a random point in
+  `[HEARTBEAT_S / 2, HEARTBEAT_S]` after connect so a reconnect wave does not
+  ping in step; the dead-peer bound below holds from connect as well. The
+  presence write runs after the ping and beside the loop: a slow or failing
+  cache never delays or skips a ping.
+- **Values.** `HEARTBEAT_S` and `HEARTBEAT_TIMEOUT_S` are finite numbers of
+  seconds >= 0 (`realtime.E004`), clamped to 3600 s (`conf.HEARTBEAT_MAX_S`);
+  `welcome` always carries valid JSON numbers.
 - **Pong deadline**, on its own clock: `HEARTBEAT_TIMEOUT_S` (at least 1 s)
   from the moment the `ping` left the queue, so a slow wire does not count
   against the client; restarted once the dispatcher is free, because a pong
@@ -305,6 +312,7 @@ the token and reconnect.
 | `realtime.E001` | error | In-memory channel layer with >1 worker — the fan-out cannot cross processes |
 | `realtime.E002` | error | Redis layer `socket_timeout` below the floor — kills a consumer parked in `BZPOPMIN` |
 | `realtime.E003` | error | An `ALLOWED_ORIGINS` entry that is not `scheme://host[:port]`, so it can never match |
+| `realtime.E004` | error | `HEARTBEAT_S` or `HEARTBEAT_TIMEOUT_S` is not a finite number of seconds >= 0 (`NaN`, `inf`, negative, a string, a bool). A socket served anyway runs on that key's default; `welcome` never carries a non-finite value |
 | `realtime.W001` | warning | No channel layer configured — delivery is a no-op |
 | `realtime.W002` | warning | Empty `ALLOWED_ORIGINS` — the origin guard is off |
 | `realtime.W003` | warning | `HEARTBEAT_S = 0` — no liveness *and* no `exp` re-check |

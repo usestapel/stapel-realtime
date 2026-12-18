@@ -20,6 +20,8 @@ W004 check was silently judging websocket routes against that unrelated
 HTTP prefix on every deployment, and nothing was ever mounted from the
 value operators thought they had set.
 """
+import math
+
 from stapel_core.conf import AppSettings
 
 realtime_settings = AppSettings(
@@ -117,9 +119,49 @@ def url_prefix() -> str:
     return URL_PREFIX_DEFAULT
 
 
+#: Longest ``HEARTBEAT_S`` / ``HEARTBEAT_TIMEOUT_S`` the server honours and
+#: advertises in ``welcome``: one hour. A larger value is clamped to it.
+HEARTBEAT_MAX_S = 3600.0
+
+_HEARTBEAT_DEFAULTS = {"HEARTBEAT_S": 25.0, "HEARTBEAT_TIMEOUT_S": 10.0}
+
+
+def valid_seconds(value) -> bool:
+    """Is ``value`` a finite number of seconds >= 0? ``bool`` is not a number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value) and value >= 0
+
+
+def _heartbeat_value(key: str) -> float:
+    """The setting as seconds: invalid -> the default, above the cap -> the cap.
+
+    ``realtime.E004`` reports an invalid value; this keeps a socket that is
+    served anyway (a host that ignores check errors) off ``inf``/``NaN``.
+    """
+    value = getattr(realtime_settings, key)
+    if not valid_seconds(value):
+        return _HEARTBEAT_DEFAULTS[key]
+    return min(float(value), HEARTBEAT_MAX_S)
+
+
+def heartbeat_s() -> float:
+    """``HEARTBEAT_S`` as a finite number of seconds in ``[0, HEARTBEAT_MAX_S]``."""
+    return _heartbeat_value("HEARTBEAT_S")
+
+
+def heartbeat_timeout_s() -> float:
+    """``HEARTBEAT_TIMEOUT_S`` as a finite number of seconds in ``[0, HEARTBEAT_MAX_S]``."""
+    return _heartbeat_value("HEARTBEAT_TIMEOUT_S")
+
+
 __all__ = [
+    "HEARTBEAT_MAX_S",
     "NON_APPSETTINGS_AXES",
     "URL_PREFIX_DEFAULT",
+    "heartbeat_s",
+    "heartbeat_timeout_s",
     "realtime_settings",
     "url_prefix",
+    "valid_seconds",
 ]
