@@ -4,6 +4,51 @@ All notable changes to stapel-realtime are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Pre-1.0 semver: **minor = breaking**, patch = compatible.
 
+## [Unreleased]
+
+### Fixed — an idle socket no longer reconnects about every 60 seconds
+
+The heartbeat waited out the whole pong grace after every ping, answered or
+not, before it slept again, so the server pinged every `HEARTBEAT_S +
+HEARTBEAT_TIMEOUT_S` (35 s with the defaults, in every release since 0.1.0).
+The web and KMP clients count any frame as proof of life and give up after
+exactly that much silence, so an idle connection was dropped and
+re-established about every 60 s, each time a `hello` and a replay per open
+stream. Measured on an idle socket: the base drops every 60.0 s; this branch
+holds one connection for 210 s with pings every 25 s. Ping to ping with a 0.4 s
+beat and the 1 s grace was 1.40 s on 0.3.0 and is 0.40 s now, on the in-memory
+and the Redis layer.
+
+- Pings go out every `HEARTBEAT_S`, from ping to ping. The pong deadline runs
+  on its own clock: a missing pong still closes 4408 `HEARTBEAT_TIMEOUT_S`
+  after the ping left the queue, the deadline still restarts while a handler
+  holds the dispatcher, one ping is pending at a time (a tick that finds the
+  previous one unanswered sends none), and a ping still waits for room in the
+  queue. A client that stops answering is now closed within `HEARTBEAT_S +
+  HEARTBEAT_TIMEOUT_S` of its last pong (it used to take up to twice that).
+  The first ping falls at a random point in `[HEARTBEAT_S / 2, HEARTBEAT_S]`
+  after connect, so a reconnect wave does not ping in step; that bound holds
+  from connect as well.
+- The presence lease is renewed after the ping, beside the loop: a slow or
+  failing cache no longer delays or skips a ping.
+
+### Added — `welcome` advertises the heartbeat terms
+
+- `welcome` carries `heartbeat_s` (the ping period, 0 when the server sends
+  no pings) and `heartbeat_timeout_s` (the pong grace, as enforced), on both
+  consumers. Additive: clients that do not know the fields ignore them. A
+  client can size its silence window from them (`heartbeat_s * 1.5 +
+  heartbeat_timeout_s`) instead of from a compiled-in default, so a
+  deployment that changes `HEARTBEAT_S` keeps its clients connected.
+  `BaseStreamConsumer.welcome_payload(**fields)` builds the payload for a
+  subclass that sends its own `welcome`.
+- `realtime.E004` (error): `HEARTBEAT_S` and `HEARTBEAT_TIMEOUT_S` must be
+  finite numbers of seconds >= 0 (a bool is not a number). Values are clamped
+  to 3600 s; a non-finite or invalid value falls back to the key's default, so
+  `welcome` never carries `Infinity` or `NaN`.
+- `realtime.W008` warns when `HEARTBEAT_S` plus a 5 s margin reaches 35 s, the
+  window the shipped clients use until they read the advertised values.
+
 ## [0.3.0] — 2026-12-17
 
 ### Changed (breaking) — a resumable socket sends no journal frame before `hello`

@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import random
 import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Sequence
@@ -56,7 +57,7 @@ from .close_codes import (
     CLOSE_STREAM_UNKNOWN,
     CLOSE_UNAUTHENTICATED,
 )
-from .conf import realtime_settings
+from .conf import heartbeat_s, heartbeat_timeout_s, realtime_settings
 from .delivery import GROUP_TYPE_FRAME, GROUP_TYPE_REVOKE, GROUP_TYPE_SIGNAL
 from .streams import InvalidStreamKey, build_stream_key, group_name, parse_stream_key
 
@@ -65,6 +66,13 @@ logger = logging.getLogger(__name__)
 #: Malformed frames tolerated before the socket is closed 4400. One is a
 #: client bug worth reporting; a stream of them is a client that will not stop.
 _PROTOCOL_STRIKES = 3
+
+
+def _seconds(value: float) -> int | float:
+    """A finite duration for the wire: ``25``, not ``25.0``."""
+    if not math.isfinite(value):
+        raise ValueError(f"not a finite duration: {value!r}")
+    return int(value) if float(value).is_integer() else value
 
 
 @dataclass(frozen=True)
@@ -117,6 +125,8 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
         self._closing = False
         self._writer_task: asyncio.Task | None = None
         self._heartbeat_task: asyncio.Task | None = None
+        self._pong_task: asyncio.Task | None = None
+        self._presence_task: asyncio.Task | None = None
         self._reauthorize_task: asyncio.Task | None = None
         self._wire_progress_at = time.monotonic()
         self._wire_closed = False
@@ -163,7 +173,7 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
             family=self.presence_family(),
         )
         self._writer_task = asyncio.create_task(self._writer_loop())
-        interval = float(realtime_settings.HEARTBEAT_S or 0)
+        interval = heartbeat_s()
         if interval > 0:
             self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(interval))
         recheck = self._reauthorize_interval()
@@ -178,6 +188,8 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
             self._heartbeat_task,
             self._writer_task,
             self._reauthorize_task,
+            getattr(self, "_pong_task", None),
+            getattr(self, "_presence_task", None),
             getattr(self, "_stall_task", None),
         ):
             if task is not None:
@@ -301,13 +313,31 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
 
     async def on_hello(self, frame: wire.Frame) -> None:
         """Ephemeral default: acknowledge, nothing to replay."""
-        await self.send_frame(wire.WELCOME, {"server_seq": 0})
+        await self.send_frame(wire.WELCOME, self.welcome_payload(server_seq=0))
+
+    def welcome_payload(self, **fields: Any) -> dict[str, Any]:
+        """``fields`` plus the heartbeat terms this socket is held to.
+
+        ``heartbeat_s`` is the ping period (0: the server sends no pings) and
+        ``heartbeat_timeout_s`` the grace for a ``pong``, as enforced. A
+        client sizes its own silence window from them instead of from a
+        compiled-in default, so a deployment that changes ``HEARTBEAT_S``
+        does not have its clients reconnect on an idle socket.
+        """
+        return {
+            **fields,
+            "heartbeat_s": _seconds(heartbeat_s()),
+            "heartbeat_timeout_s": _seconds(self._stall_limit()),
+        }
 
     async def on_ping(self, frame: wire.Frame) -> None:
         await self.send_frame(wire.PONG)
 
     async def on_pong(self, frame: wire.Frame) -> None:
         self._pong_pending = False
+        answered = self.__dict__.get("_pong_answered")
+        if answered is not None:
+            answered.set()
 
     # ── group events (server -> socket) ──────────────────────────────────
 
@@ -468,7 +498,7 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
         self._outbox.put_nowait(envelope)
 
     def _stall_limit(self) -> float:
-        return max(1.0, float(realtime_settings.HEARTBEAT_TIMEOUT_S))
+        return max(1.0, heartbeat_timeout_s())
 
     def _watch_stall(self) -> None:
         task = getattr(self, "_stall_task", None)
@@ -536,39 +566,68 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
     # ── heartbeat + token expiry ─────────────────────────────────────────
 
     async def _heartbeat_loop(self, interval: float):
+        """One tick every ``interval`` seconds, measured from tick to tick.
+
+        A tick re-checks the token's ``exp``, sends a ``ping`` unless the
+        previous one is still unanswered (one at a time) and renews the
+        presence lease. The first tick comes after a random share
+        (one half to all) of ``interval``, so sockets that reconnect together
+        do not ping in step; every later tick is one ``interval`` after the
+        one before. The pong deadline runs on its own task, so neither the
+        client's answer nor the wait for it moves the next tick: an idle
+        client hears a frame every ``HEARTBEAT_S``, the period ``welcome``
+        advertises. A ping waits for room in the queue like every protocol
+        frame; a tick that overran is not repaid with a burst.
+        """
         timeout = self._stall_limit()
+        due = time.monotonic() + interval * random.uniform(0.5, 1.0)
         while True:
-            await asyncio.sleep(interval)
+            await asyncio.sleep(max(0.0, due - time.monotonic()))
+            due += interval
             if self._closing:
                 return
             if self._token_expired():
                 await self._close_expired()
                 return
+            if not self._pong_pending:
+                if not await self._send_ping(timeout):
+                    return
             # The same tick renews the presence lease: one timer for "this
-            # socket is alive" and "this person is watching", so the two can
-            # never drift apart.
-            if self._presence_session:
-                await self._presence_write(
-                    presence.record_heartbeat,
-                    self._user_id(),
-                    self._presence_session,
-                    family=self.presence_family(),
-                )
-            # One ping at a time: this loop does not send the next before the
-            # previous one is answered.
-            self._pong_pending = True
-            self._ping_taken.clear()
-            ping = wire.frame(wire.PING, None, stream=self.stream_key)
-            self._ping_envelope = ping
-            if not await self._enqueue_paced(ping):
-                return
-            if not await self._until(self._ping_taken):
-                return
-            if not await self._pong_within(timeout):
-                return
-            if self._token_expired():
-                await self._close_expired()
-                return
+            # socket is alive" and "this person is watching". The write runs
+            # beside the loop, after the ping, so a slow or failing cache can
+            # neither delay nor skip the next ping.
+            self._renew_presence()
+            now = time.monotonic()
+            if due <= now:
+                due = now + interval
+
+    def _renew_presence(self) -> None:
+        """Start this tick's lease renewal unless the last one is still running."""
+        if not self._presence_session:
+            return
+        task = self._presence_task
+        if task is not None and not task.done():
+            return
+        self._presence_task = asyncio.create_task(
+            self._presence_write(
+                presence.record_heartbeat,
+                self._user_id(),
+                self._presence_session,
+                family=self.presence_family(),
+            )
+        )
+
+    async def _send_ping(self, timeout: float) -> bool:
+        """Queue one ``ping`` and start its pong deadline. False when closing."""
+        self._pong_pending = True
+        self._ping_taken.clear()
+        answered = self.__dict__["_pong_answered"] = asyncio.Event()
+        ping = wire.frame(wire.PING, None, stream=self.stream_key)
+        self._ping_envelope = ping
+        if not await self._enqueue_paced(ping):
+            return False
+        self._pong_task = asyncio.create_task(self._pong_deadline(answered, timeout))
+        return True
 
     async def _until(self, event: asyncio.Event) -> bool:
         """Wait for ``event``; False if the socket starts closing first."""
@@ -581,27 +640,38 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
             stop.cancel()
         return not self._closing
 
-    async def _pong_within(self, timeout: float) -> bool:
-        """The pong deadline runs from the moment the ping left the queue.
+    async def _pong_deadline(self, answered: asyncio.Event, timeout: float) -> None:
+        """Close 4408 unless this ping is answered within ``timeout``.
 
-        A pong is handled only between two handlers, so while one holds the
-        dispatcher (a long replay) the answer may be waiting behind it: the
-        deadline restarts once the dispatcher is free. A reader that is dead
-        meanwhile stops taking frames, and the stall watch closes it 4413.
+        The deadline runs from the moment the ping left the queue, so a slow
+        wire does not count against the client. A pong is handled only
+        between two handlers, so while one holds the dispatcher (a long
+        replay) the answer may be waiting behind it: the deadline restarts
+        once the dispatcher is free. A reader that is dead meanwhile stops
+        taking frames, and the stall watch closes it 4413.
         """
+        if not await self._until(self._ping_taken):
+            return
         while True:
-            await asyncio.sleep(timeout)
-            if self._closing:
-                return False
-            if not self._pong_pending:
-                return True
+            try:
+                await asyncio.wait_for(self._until(answered), timeout)
+                return
+            except asyncio.TimeoutError:
+                pass
+            if self._closing or answered.is_set():
+                return
             if self.__dict__.get("_busy"):
                 if not await self._until(self._idle_event()):
-                    return False
+                    return
                 continue
+            logger.info(
+                "realtime: %s answered no ping for %.0fs; closing 4408",
+                self.stream_key,
+                timeout,
+            )
             self._closing = True
             await self.close(code=CLOSE_HEARTBEAT_TIMEOUT)
-            return False
+            return
 
     # ── periodic re-authorization ────────────────────────────────────────
 
@@ -615,7 +685,7 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
         cache = float(realtime_settings.AUTHORIZE_CACHE_S or 0)
         if cache > 0:
             return cache
-        return float(realtime_settings.HEARTBEAT_S or 0)
+        return heartbeat_s()
 
     async def _reauthorize_loop(self, interval: float):
         """Re-run ``authorize()`` every ``interval`` seconds, uncached.
@@ -733,7 +803,7 @@ class EphemeralStreamConsumer(BaseStreamConsumer):
     """
 
     async def on_hello(self, frame: wire.Frame) -> None:
-        await self.send_frame(wire.WELCOME, {"ephemeral": True})
+        await self.send_frame(wire.WELCOME, self.welcome_payload(ephemeral=True))
 
 
 class ResumableStreamConsumer(BaseStreamConsumer):
@@ -812,7 +882,9 @@ class ResumableStreamConsumer(BaseStreamConsumer):
         # The client's word is the cursor, also on a re-hello: what this
         # socket sent earlier is not what the client says it holds.
         self._max_seq_sent = last_seq
-        if not await self.send_frame(wire.WELCOME, {"server_seq": server_seq}):
+        if not await self.send_frame(
+            wire.WELCOME, self.welcome_payload(server_seq=server_seq)
+        ):
             return
 
         limit = int(realtime_settings.MAX_REPLAY)

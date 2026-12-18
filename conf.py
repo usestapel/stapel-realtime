@@ -20,18 +20,23 @@ W004 check was silently judging websocket routes against that unrelated
 HTTP prefix on every deployment, and nothing was ever mounted from the
 value operators thought they had set.
 """
+import math
+
 from stapel_core.conf import AppSettings
 
 realtime_settings = AppSettings(
     "STAPEL_REALTIME",
     defaults={
         # ── liveness ─────────────────────────────────────────────────────
-        # Seconds between server-initiated ``ping`` frames. Each tick also
+        # Seconds from one server-initiated ``ping`` to the next, advertised
+        # to the client in ``welcome`` (``heartbeat_s``). Each tick also
         # re-checks the JWT's ``exp`` (spec §6.4): a socket that outlives its
         # token is a session with a revoked credential. 0 disables both — a
         # warning-level system check, never silently.
         "HEARTBEAT_S": 25,
-        # Seconds to wait for the client's ``pong`` before closing 4408.
+        # Seconds to wait for the client's ``pong`` before closing 4408, on
+        # a clock of its own (it never delays the next ping); advertised in
+        # ``welcome`` (``heartbeat_timeout_s``).
         "HEARTBEAT_TIMEOUT_S": 10,
         # ── resumable streams ────────────────────────────────────────────
         # Widest resume gap replayed inline. A wider gap answers a ``resync``
@@ -114,9 +119,49 @@ def url_prefix() -> str:
     return URL_PREFIX_DEFAULT
 
 
+#: Longest ``HEARTBEAT_S`` / ``HEARTBEAT_TIMEOUT_S`` the server honours and
+#: advertises in ``welcome``: one hour. A larger value is clamped to it.
+HEARTBEAT_MAX_S = 3600.0
+
+_HEARTBEAT_DEFAULTS = {"HEARTBEAT_S": 25.0, "HEARTBEAT_TIMEOUT_S": 10.0}
+
+
+def valid_seconds(value) -> bool:
+    """Is ``value`` a finite number of seconds >= 0? ``bool`` is not a number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value) and value >= 0
+
+
+def _heartbeat_value(key: str) -> float:
+    """The setting as seconds: invalid -> the default, above the cap -> the cap.
+
+    ``realtime.E004`` reports an invalid value; this keeps a socket that is
+    served anyway (a host that ignores check errors) off ``inf``/``NaN``.
+    """
+    value = getattr(realtime_settings, key)
+    if not valid_seconds(value):
+        return _HEARTBEAT_DEFAULTS[key]
+    return min(float(value), HEARTBEAT_MAX_S)
+
+
+def heartbeat_s() -> float:
+    """``HEARTBEAT_S`` as a finite number of seconds in ``[0, HEARTBEAT_MAX_S]``."""
+    return _heartbeat_value("HEARTBEAT_S")
+
+
+def heartbeat_timeout_s() -> float:
+    """``HEARTBEAT_TIMEOUT_S`` as a finite number of seconds in ``[0, HEARTBEAT_MAX_S]``."""
+    return _heartbeat_value("HEARTBEAT_TIMEOUT_S")
+
+
 __all__ = [
+    "HEARTBEAT_MAX_S",
     "NON_APPSETTINGS_AXES",
     "URL_PREFIX_DEFAULT",
+    "heartbeat_s",
+    "heartbeat_timeout_s",
     "realtime_settings",
     "url_prefix",
+    "valid_seconds",
 ]

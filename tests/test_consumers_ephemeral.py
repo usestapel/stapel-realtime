@@ -174,7 +174,9 @@ class TestDelivery:
 
     async def test_welcome_says_the_stream_has_no_journal(self, user):
         socket = await open_stream(OpenConsumer, user=user, url_kwargs=WS_KWARGS)
-        assert (await socket.hello()).payload == {"ephemeral": True}
+        payload = (await socket.hello()).payload
+        assert payload["ephemeral"] is True
+        assert "server_seq" not in payload
         await socket.close()
 
 

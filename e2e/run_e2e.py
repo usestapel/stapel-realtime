@@ -16,6 +16,11 @@ ASGI host, then measures:
    transaction: how many frames arrive, in what wall time, at what rate. The
    number is what tells the client library whether debouncing
    ``useSignalInvalidate`` is a nicety or a requirement.
+4. **Ping cadence on an idle socket** — both workers restarted with the beat
+   scaled down (``IDLE_BEAT`` s, the 1 s pong grace): a client that answers
+   every ping hears one every beat, never a silence as long as the shipped
+   clients' window (beat + grace), and is not closed; one that stops
+   answering is closed 4408 within beat + grace of its last pong.
 
 Run:  /Users/apple/Projects/stapel/.venv/bin/python e2e/run_e2e.py
 Exit 0 and "E2E PASS" is the gate; the measurements are printed either way.
@@ -40,13 +45,16 @@ REPO = Path(__file__).resolve().parent.parent
 # not a runtime knob (declared in CONFIG.MD under the e2e host all the same).
 STATE = Path(os.environ.get("REALTIME_E2E_DIR", "/tmp/stapel-realtime-e2e"))  # noqa: CFG001
 PY = sys.executable
-REDIS_CONTAINER = "stapel-realtime-e2e-redis"
+REDIS_CONTAINER = f"stapel-realtime-e2e-redis-{os.getpid()}"
 REDIS_PORT = 6399
 WORKER_A = 8771
 WORKER_B = 8772
 STREAM = "e2e:ws:42"
 JOURNAL = "e2e:ws:43:journal"
 BULK = 100
+IDLE_BEAT = 1.0
+IDLE_GRACE = 1.0
+IDLE_PERIODS = 4
 
 ENV = {
     **os.environ,
@@ -102,11 +110,11 @@ def stop_redis():
                    capture_output=True, text=True)
 
 
-def start_worker(port):
+def start_worker(port, env=None):
     process = subprocess.Popen(
         [PY, "-m", "uvicorn", "e2e.asgi:application",
          "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
-        cwd=REPO, env=ENV,
+        cwd=REPO, env=env or ENV,
     )
     for _ in range(80):
         try:
@@ -356,6 +364,89 @@ async def scenarios(token):
     }
 
 
+def stop_workers(workers):
+    for process in workers:
+        process.send_signal(signal.SIGTERM)
+    for process in workers:
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:  # pragma: no cover
+            process.kill()
+
+
+async def idle_watch(socket, seconds, answer_pings=None):
+    """Every frame for ``seconds`` (or until the close), timed on arrival.
+
+    Answers the first ``answer_pings`` pings (all of them when None).
+    Returns (frame arrival times, ping arrival times, close code, closed at).
+    """
+    frames, pings = [], []
+    deadline = time.monotonic() + seconds
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return frames, pings, None, None
+        try:
+            raw = await asyncio.wait_for(socket.recv(), left)
+        except asyncio.TimeoutError:
+            return frames, pings, None, None
+        except websockets.ConnectionClosed as closed:
+            code = closed.rcvd.code if closed.rcvd else None
+            return frames, pings, code, time.monotonic()
+        now = time.monotonic()
+        frames.append(now)
+        frame = json.loads(raw)
+        if frame["type"] == "ping":
+            pings.append(now)
+            if answer_pings is None or len(pings) <= answer_pings:
+                await socket.send(json.dumps({"v": 1, "type": "pong", "payload": {}}))
+
+
+async def idle_scenarios(token):
+    beat, grace = IDLE_BEAT, IDLE_GRACE
+    window = beat + grace  # the shipped clients' silence window, scaled
+    step(f"idle sockets, beat {beat:g}s, grace {grace:g}s: pings every beat, no close")
+    ephemeral = await open_socket(WORKER_A, token)
+    await ephemeral.send(json.dumps({"v": 1, "type": "hello", "payload": {}}))
+    welcome = await next_frame(ephemeral)
+    check(welcome["type"] == "welcome"
+          and welcome["payload"].get("heartbeat_s") == beat
+          and welcome["payload"].get("heartbeat_timeout_s") == grace,
+          f"welcome advertises the heartbeat: {welcome['payload']}")
+    journal = await open_journal(WORKER_B, token)
+    await journal.send(json.dumps({"v": 1, "type": "hello", "payload": {"last_seq": 0}}))
+    await journal_frames_until(journal, lambda f: f["type"] == "replay_done")
+
+    seconds = IDLE_PERIODS * beat + beat / 2
+    results = await asyncio.gather(
+        idle_watch(ephemeral, seconds), idle_watch(journal, seconds)
+    )
+    measured = {}
+    for name, (frames, pings, code, _) in zip(("worker A, ephemeral", "worker B, journal"), results):
+        gaps = [b - a for a, b in zip(pings, pings[1:])]
+        silences = [b - a for a, b in zip(frames, frames[1:])]
+        measured[name] = gaps
+        print(f"    {name}: ping-to-ping {', '.join(f'{g:.3f}' for g in gaps)} s")
+        check(code is None, f"{name}: not closed while idle (close {code})")
+        check(len(pings) >= IDLE_PERIODS, f"{name}: {len(pings)} pings in {IDLE_PERIODS} beats")
+        check(all(beat * 0.8 < g < beat * 1.35 for g in gaps),
+              f"{name}: every ping-to-ping interval is the beat ({beat:g}s)")
+        check(bool(silences) and max(silences) < window * 0.75,
+              f"{name}: longest silence {max(silences or [0]):.3f}s, "
+              f"well inside the client window {window:g}s")
+    await ephemeral.close()
+    await journal.close()
+
+    step("a client that stops answering is closed 4408 within beat + grace")
+    quiet = await open_socket(WORKER_B, token)
+    frames, pings, code, closed_at = await idle_watch(quiet, 4 * window, answer_pings=1)
+    after = (closed_at - pings[0]) if closed_at and pings else float("inf")
+    check(code == 4408, f"closed {code}")
+    check(after < window + 0.5,
+          f"closed {after:.3f}s after its last pong (beat + grace = {window:g}s)")
+    return measured
+
+
 def main():
     workers = []
     try:
@@ -383,15 +474,20 @@ def main():
 
         results = asyncio.run(scenarios(identity["token"]))
         asyncio.run(resumable_scenarios(identity["token"]))
+
+        step(f"restart both workers with HEARTBEAT_S={IDLE_BEAT:g}, "
+             f"HEARTBEAT_TIMEOUT_S={IDLE_GRACE:g}")
+        stop_workers(workers)
+        scaled = {
+            **ENV,
+            "REALTIME_E2E_HEARTBEAT_S": str(IDLE_BEAT),
+            "REALTIME_E2E_HEARTBEAT_TIMEOUT_S": str(IDLE_GRACE),
+        }
+        workers = [start_worker(WORKER_A, scaled), start_worker(WORKER_B, scaled)]
+        results["idle_ping_intervals_s"] = asyncio.run(idle_scenarios(identity["token"]))
         print(json.dumps(results, indent=2))
     finally:
-        for process in workers:
-            process.send_signal(signal.SIGTERM)
-        for process in workers:
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:  # pragma: no cover
-                process.kill()
+        stop_workers(workers)
         stop_redis()
 
     if FAILURES:
