@@ -4,7 +4,7 @@ All notable changes to stapel-realtime are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Pre-1.0 semver: **minor = breaking**, patch = compatible.
 
-## [Unreleased]
+## [0.3.1] — 2026-12-18
 
 ### Fixed — an idle socket no longer reconnects about every 60 seconds
 
