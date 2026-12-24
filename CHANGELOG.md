@@ -14,7 +14,15 @@ Both consumers now answer with the offered scheme name (`bearer`,
 `authorization`, `access_token`, `jwt` or `token`), never the token. A
 handshake that offers none of these is answered without a subprotocol, as
 before. The single-value form `["bearer.<token>"]` still authenticates but gets
-no subprotocol back, so a browser has to use the pair.
+no subprotocol back, so a browser has to use the pair. A `subprotocol=` that a
+host's `accept()` override passes wins over the scheme name.
+
+Known limits:
+
+- A browser cannot read the close code of a handshake refused before accept; it
+  sees 1006.
+- The new step in `e2e/run_e2e.py` has not been executed (it needs docker).
+- The Redis tests were not run locally for this change.
 
 ## [0.3.1] — 2026-12-18
 

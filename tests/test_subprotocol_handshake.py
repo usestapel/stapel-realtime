@@ -191,6 +191,80 @@ async def test_without_a_scheme_on_offer_nothing_is_selected(
     assert message["subprotocol"] is None
 
 
+class _ZeroArgument:
+    async def accept(self):
+        await super().accept(subprotocol="chat.v1")
+
+
+class _HeadersOnly:
+    async def accept(self, headers=None):
+        await super().accept(subprotocol="chat.v1")
+
+
+class _DefaultValue:
+    async def accept(self, subprotocol="chat.v1", **kwargs):
+        await super().accept(subprotocol=subprotocol, **kwargs)
+
+
+class _SetDefault:
+    async def accept(self, *args, **kwargs):
+        kwargs.setdefault("subprotocol", "chat.v1")
+        await super().accept(*args, **kwargs)
+
+
+class _Explicit:
+    async def accept(self, *args, **kwargs):
+        await super().accept(subprotocol="chat.v1")
+
+
+class _PassesNothing:
+    async def accept(self):
+        await super().accept()
+
+
+async def _overridden(consumer, override, channel, provider, user):
+    """The handshake of ``consumer`` with a host's ``accept`` override."""
+
+    class Host(override, consumer):
+        pass
+
+    token = await _mint(provider, user)
+    if channel == "subprotocol":
+        return await _handshake(_communicator(Host, ["bearer", token, "chat.v1"]))
+    return await _handshake(
+        _communicator(
+            Host,
+            ["chat.v1"],
+            headers=[(b"authorization", f"Bearer {token}".encode())],
+        )
+    )
+
+
+@CONSUMERS
+@pytest.mark.parametrize("channel", ["subprotocol", "header"])
+@pytest.mark.parametrize(
+    "override",
+    [_ZeroArgument, _HeadersOnly, _DefaultValue, _SetDefault, _Explicit],
+)
+async def test_a_host_override_of_accept_wins(
+    consumer, override, channel, provider, user
+):
+    message = await _overridden(consumer, override, channel, provider, user)
+    assert message["type"] == "websocket.accept"
+    assert message["subprotocol"] == "chat.v1"
+
+
+@CONSUMERS
+async def test_an_override_that_passes_nothing_gets_the_scheme(
+    consumer, provider, user
+):
+    message = await _overridden(
+        consumer, _PassesNothing, "subprotocol", provider, user
+    )
+    assert message["type"] == "websocket.accept"
+    assert message["subprotocol"] == "bearer"
+
+
 def test_the_scheme_names_are_the_ones_core_reads():
     from stapel_core.django.jwt import channels as core_channels
 

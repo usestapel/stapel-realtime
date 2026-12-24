@@ -276,6 +276,10 @@ consumers answer the handshake with the offered scheme name, never the token.
 The single-value form `["bearer.<token>"]` gets no subprotocol back, so it
 works only for clients that do not require one.
 
+In a consumer that overrides `accept()`, a host's `subprotocol=` wins over the
+auth scheme. A browser then needs the host's value to be one the client
+offered.
+
 ### Frame types
 
 Eleven names are reserved fleet-wide by the core (`comm.signals.RESERVED_FRAME_TYPES`)

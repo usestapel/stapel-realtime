@@ -166,7 +166,7 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
 
         self.group = group_name(self.stream_key)
         await self.channel_layer.group_add(self.group, self.channel_name)
-        await self.accept(subprotocol=self._auth_subprotocol())
+        await self.accept()
         # 4. Presence, only now: a socket refused above never happened, and
         #    counting it would make the fleet's liveness oracle answer yes for
         #    a person who was just told no.
@@ -186,6 +186,12 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
             self._reauthorize_task = asyncio.create_task(
                 self._reauthorize_loop(recheck)
             )
+
+    async def accept(self, subprotocol=None, **kwargs):
+        """Without an explicit ``subprotocol``, answer with the auth scheme."""
+        if subprotocol is None:
+            subprotocol = self._auth_subprotocol()
+        await super().accept(subprotocol=subprotocol, **kwargs)
 
     def _auth_subprotocol(self) -> str | None:
         """The offered auth scheme name to answer the handshake with.
