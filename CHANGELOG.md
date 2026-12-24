@@ -4,7 +4,7 @@ All notable changes to stapel-realtime are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Pre-1.0 semver: **minor = breaking**, patch = compatible.
 
-## [Unreleased] — patch
+## [0.3.2] — 2026-12-24
 
 ### Fixed — a browser can authenticate with a subprotocol token
 
