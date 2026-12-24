@@ -271,6 +271,11 @@ patterns it discovers `<app>.routing.websocket_urlpatterns` from
 `INSTALLED_APPS`. `OriginGuard` is usable standalone for a host composing its
 own stack.
 
+A browser passes its token as `new WebSocket(url, ["bearer", token])`. Both
+consumers answer the handshake with the offered scheme name, never the token.
+The single-value form `["bearer.<token>"]` gets no subprotocol back, so it
+works only for clients that do not require one.
+
 ### Frame types
 
 Eleven names are reserved fleet-wide by the core (`comm.signals.RESERVED_FRAME_TYPES`)

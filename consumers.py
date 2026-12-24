@@ -67,6 +67,11 @@ logger = logging.getLogger(__name__)
 #: client bug worth reporting; a stream of them is a client that will not stop.
 _PROTOCOL_STRIKES = 3
 
+#: Subprotocol values core's handshake reads as "the token follows".
+_AUTH_SUBPROTOCOLS = frozenset(
+    {"authorization", "bearer", "access_token", "jwt", "token"}
+)
+
 
 def _seconds(value: float) -> int | float:
     """A finite duration for the wire: ``25``, not ``25.0``."""
@@ -161,7 +166,7 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
 
         self.group = group_name(self.stream_key)
         await self.channel_layer.group_add(self.group, self.channel_name)
-        await self.accept()
+        await self.accept(subprotocol=self._auth_subprotocol())
         # 4. Presence, only now: a socket refused above never happened, and
         #    counting it would make the fleet's liveness oracle answer yes for
         #    a person who was just told no.
@@ -181,6 +186,18 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
             self._reauthorize_task = asyncio.create_task(
                 self._reauthorize_loop(recheck)
             )
+
+    def _auth_subprotocol(self) -> str | None:
+        """The offered auth scheme name to answer the handshake with.
+
+        A client that offers subprotocols fails the connection unless the
+        answer names one of them. Only a bare scheme name is ever selected:
+        every other value in an auth offer may hold the token.
+        """
+        for offered in self.scope.get("subprotocols") or ():
+            if offered.lower() in _AUTH_SUBPROTOCOLS:
+                return offered
+        return None
 
     async def disconnect(self, code):
         self._closing = True

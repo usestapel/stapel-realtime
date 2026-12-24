@@ -4,6 +4,18 @@ All notable changes to stapel-realtime are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Pre-1.0 semver: **minor = breaking**, patch = compatible.
 
+## [Unreleased] — patch
+
+### Fixed — a browser can authenticate with a subprotocol token
+
+`new WebSocket(url, ["bearer", token])` could not connect: the server accepted
+the token but selected no subprotocol, and a browser fails such a handshake.
+Both consumers now answer with the offered scheme name (`bearer`,
+`authorization`, `access_token`, `jwt` or `token`), never the token. A
+handshake that offers none of these is answered without a subprotocol, as
+before. The single-value form `["bearer.<token>"]` still authenticates but gets
+no subprotocol back, so a browser has to use the pair.
+
 ## [0.3.1] — 2026-12-18
 
 ### Fixed — an idle socket no longer reconnects about every 60 seconds

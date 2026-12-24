@@ -244,6 +244,16 @@ async def scenarios(token):
     welcome = await next_frame(socket_a)
     check(welcome["type"] == "welcome", f"welcome received: {welcome}")
 
+    step("a subprotocol token is answered with the scheme name")
+    offered = await websockets.connect(
+        f"ws://127.0.0.1:{WORKER_A}/ws/e2e/42",
+        origin=f"http://127.0.0.1:{WORKER_A}",
+        subprotocols=["bearer", token], open_timeout=10,
+    )
+    check(offered.subprotocol == "bearer",
+          f"handshake selected bearer: {offered.subprotocol == 'bearer'}")
+    await offered.close()
+
     step("an unauthenticated socket is refused before accept (4401)")
     try:
         await websockets.connect(
