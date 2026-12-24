@@ -9,10 +9,12 @@ JWT middleware and a token minted by core. The client is Channels'
 ``WebsocketCommunicator``, not a browser: the assertion is on the ASGI
 ``websocket.accept`` message.
 """
+import inspect
 import logging
 
 import pytest
 from asgiref.sync import sync_to_async
+from channels.generic.websocket import AsyncWebsocketConsumer
 from channels.testing.websocket import WebsocketCommunicator
 from django.urls import path
 
@@ -263,6 +265,27 @@ async def test_an_override_that_passes_nothing_gets_the_scheme(
     )
     assert message["type"] == "websocket.accept"
     assert message["subprotocol"] == "bearer"
+
+
+class _PositionalHeaders:
+    async def accept(self, subprotocol=None):
+        await super().accept("chat.v1", [(b"x-a", b"1")])
+
+
+@pytest.mark.skipif(
+    "headers" not in inspect.signature(AsyncWebsocketConsumer.accept).parameters,
+    reason="this Channels version's accept() has no headers parameter",
+)
+@CONSUMERS
+async def test_a_host_override_may_pass_headers_positionally(
+    consumer, provider, user
+):
+    message = await _overridden(
+        consumer, _PositionalHeaders, "subprotocol", provider, user
+    )
+    assert message["type"] == "websocket.accept"
+    assert message["subprotocol"] == "chat.v1"
+    assert list(message["headers"]) == [(b"x-a", b"1")]
 
 
 def test_the_scheme_names_are_the_ones_core_reads():

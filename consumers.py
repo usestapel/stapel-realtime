@@ -187,11 +187,11 @@ class BaseStreamConsumer(AsyncJsonWebsocketConsumer):
                 self._reauthorize_loop(recheck)
             )
 
-    async def accept(self, subprotocol=None, **kwargs):
+    async def accept(self, subprotocol=None, *args, **kwargs):
         """Without an explicit ``subprotocol``, answer with the auth scheme."""
         if subprotocol is None:
             subprotocol = self._auth_subprotocol()
-        await super().accept(subprotocol=subprotocol, **kwargs)
+        await super().accept(subprotocol, *args, **kwargs)
 
     def _auth_subprotocol(self) -> str | None:
         """The offered auth scheme name to answer the handshake with.
